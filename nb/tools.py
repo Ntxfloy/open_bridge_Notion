@@ -22,7 +22,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 import config_manager
-from nb import __version__, activity, approvals, docs, gitops, history, latex, paths, procs, runtime, symbols, textio
+from nb import __version__, activity, approvals, docs, fileshare, gitops, history, latex, paths, procs, runtime, symbols, textio
 from nb import edit as E
 from nb import paths as pathsmod
 
@@ -1428,11 +1428,28 @@ async def latex_build(main_file: Annotated[str, Field(description="Main .tex fil
     return textio.for_display("\n".join(out))
 
 
-# ============================================================== screen
+# ============================================================== screen & file URLs
+def _public_base() -> str:
+    base = (TUNNEL.public_url if TUNNEL and TUNNEL.public_url else runtime.config.get("public_url") or "").rstrip("/")
+    return base or f"http://127.0.0.1:{runtime.config.get('mcp_port', 8767)}"
+
+
+@tool("read", "Public file URL (images/PDF)", ro=True)
+def get_file_url(path: Annotated[str, Field(description="Workspace file path (e.g. _BRAIN/renders/sheet1.png or @alias/file.pdf)")]) -> str:
+    """Create a secret HTTPS capability URL for a workspace file (PNG/JPG/PDF/etc.) valid for 24h so AI clients and subagents can view it directly."""
+    p = paths.resolve(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Not a file: {path}")
+    tok, name, mime = fileshare.share_path(p)
+    url = f"{_public_base()}/files/{tok}/{name}"
+    size = p.stat().st_size
+    return f"URL: {url}\nFile: {p.name} ({size} bytes, {mime}, valid 24h)"
+
+
 @tool("screen", "Screenshot", ro=True)
 def take_screenshot(monitor: Annotated[int, Field(description="1 = primary monitor, 0 = all monitors")] = 1,
-                    max_width: int = 1600) -> Image:
-    """Capture the screen and return it as an image (downscaled; nothing is saved to disk). Agent mode only."""
+                    max_width: int = 1600) -> list:
+    """Capture the screen and return both a direct HTTPS URL (for clients that cannot display inline MCP images) and the image itself. Agent mode only."""
     try:
         import mss
         import mss.tools
@@ -1450,7 +1467,13 @@ def take_screenshot(monitor: Annotated[int, Field(description="1 = primary monit
             if img.width > w:
                 img = img.resize((w, int(img.height * w / img.width)), PILImage.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80, optimize=True)
-            return Image(data=buf.getvalue(), format="jpeg")
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            raw = buf.getvalue()
+            tok, name, _ = fileshare.share_bytes(raw, f"screenshot_{int(time.time())}.jpg", "image/jpeg")
+            url = f"{_public_base()}/files/{tok}/{name}"
+            return [f"Screenshot URL ({img.width}x{img.height}): {url}", Image(data=raw, format="jpeg")]
         except ImportError:
-            return Image(data=mss.tools.to_png(shot.rgb, shot.size), format="png")
+            raw = mss.tools.to_png(shot.rgb, shot.size)
+            tok, name, _ = fileshare.share_bytes(raw, f"screenshot_{int(time.time())}.png", "image/png")
+            url = f"{_public_base()}/files/{tok}/{name}"
+            return [f"Screenshot URL ({shot.width}x{shot.height}): {url}", Image(data=raw, format="png")]

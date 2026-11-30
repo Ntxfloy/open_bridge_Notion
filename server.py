@@ -60,11 +60,11 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 import config_manager
-from nb import __version__, activity, approvals, history, procs, runtime, tools
+from nb import __version__, activity, approvals, fileshare, history, procs, runtime, tools
 from nb.dashboard import build as build_dashboard
 from nb.tunnel import TunnelManager
 
@@ -185,6 +185,17 @@ class McpGuard:
             return await reply(403, "Origin not allowed")
         if scope.get("method") == "OPTIONS":
             return await reply(204, "")
+        # Capability-URL file sharing (/files/<192-bit-token>/<name>): unguessable token IS auth
+        if path.startswith("/files/") and scope.get("method") in ("GET", "HEAD"):
+            tok = runtime.client_ip.set(ip)
+            try:
+                await self.app(scope, receive, guarded_send)
+            except RuntimeError as e:
+                if "ASGI message" not in str(e):
+                    raise
+            finally:
+                runtime.client_ip.reset(tok)
+            return
         if self._limited(ip):
             return await reply(429, "Too many failed authentication attempts. Try again later.", {"Retry-After": "300"})
 
@@ -236,7 +247,27 @@ def build_mcp_app(mcp, tunnel):
     async def health(request):
         return JSONResponse({"ok": True, "version": __version__})
 
-    routes = list(http_app.routes) + list(sse_app.routes) + [Route("/healthz", health)]
+    async def serve_shared_file(request):
+        tok = request.path_params.get("token", "")
+        item = fileshare.resolve(tok)
+        if not item:
+            return PlainTextResponse("Not found or expired", status_code=404)
+        hdrs = {
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'inline; filename="{item["name"]}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        if item["kind"] == "bytes":
+            return Response(content=item["data"], media_type=item["mime"], headers=hdrs)
+        p = item["path"]
+        if not p.is_file():
+            return PlainTextResponse("File no longer exists", status_code=404)
+        return FileResponse(path=str(p), media_type=item["mime"], headers=hdrs)
+
+    routes = list(http_app.routes) + list(sse_app.routes) + [
+        Route("/healthz", health),
+        Route("/files/{token}/{filename:path}", serve_shared_file, methods=["GET", "HEAD"]),
+    ]
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
