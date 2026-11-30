@@ -2,6 +2,7 @@
 config.json
 config.json.corrupt
 .config.*.tmp
+FRIEND_SETUP_GUIDE.md
 state/
 tunnel.log
 tunnel.log.1
