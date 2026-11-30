@@ -68,7 +68,7 @@ from nb import __version__, activity, approvals, history, procs, runtime, tools
 from nb.dashboard import build as build_dashboard
 from nb.tunnel import TunnelManager
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = config_manager.BASE_DIR  # next to server.py, or next to the .exe in a PyInstaller build
 ROOT_DIR = BASE_DIR.parent
 STATIC_DIR = BASE_DIR / "static"
 # bundled cloudflared.exe / rg.exe: next to the app folder (Notion PC layout) or inside it (git clone layout)
@@ -87,7 +87,8 @@ Open Notion Bridge gives you access to folders on the user's computer (workspace
 - Every change is backed up: list_changes shows them, undo_change reverts them.
 - run_command runs in the real shell of the user's computer (not a sandbox). Long-running servers/watchers:
   start_process + read_process_output. Dangerous commands may wait for the user's approval in the dashboard.
-- Secret files (.env, keys, credentials) are hidden on purpose; do not try to work around it.
+- Secret files (.env, keys, credentials) are readable only if deny_globs in config.json does not list them;
+  if a path is reported as protected by the deny-list, do not try to work around it.
 """
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}

@@ -223,15 +223,18 @@ def get_status() -> str:
         lines.append(f"  @{a}{mark}: {root}" + ("" if root.is_dir() else "  [MISSING]"))
     sh = procs.detect_shell()
     git = gitops.git_exe()
+    deny_n = len(paths.deny_patterns())
+    security = ("file tools are confined to the workspaces; secrets deny-list is on (%d patterns: .env, keys, .ssh ...). " % deny_n
+                if deny_n else "file tools are confined to the workspaces; secrets deny-list is OFF: secret files are readable/writable. ")
     lines += [f"Shell: {sh[0]} ({sh[1]}) · command confirmation: {cfg.get('confirm_commands')}",
               f"git: {git or 'not found'} · ripgrep: {RG or 'not found (slower Python search)'}",
               "LaTeX: " + (("latexmk" if shutil.which("latexmk") else "") + (" pdflatex" if shutil.which("pdflatex") else "")
                            + (" tectonic" if latex.find_tectonic() else "")).strip().replace(" ", ", ") if (shutil.which("latexmk") or shutil.which("pdflatex") or latex.find_tectonic()) else "LaTeX: not found",
               f"Tunnel: {TUNNEL.status if TUNNEL else 'n/a'} {('· ' + TUNNEL.provider) if TUNNEL and TUNNEL.provider else ''}",
               f"Backups: {HIST.stats() if HIST else 'n/a'}",
-              "Security model (honest): file tools are confined to the workspaces and block secrets "
-              "(.env, keys, .ssh ...). run_command / start_process are NOT sandboxed: they run as the Windows user; "
-              "risky commands require the user's approval in the dashboard. Changes made by commands are not covered by undo_change."]
+              "Security model (honest): " + security +
+              "run_command / start_process are NOT sandboxed: they run as the Windows user "
+              f"(command confirmation: {cfg.get('confirm_commands')}); changes made by commands are not covered by undo_change."]
     return "\n".join(lines)
 
 

@@ -31,7 +31,7 @@ IS_WIN = os.name == "nt"
 class TunnelManager:
     REGISTERED_RE = re.compile(r"Registered tunnel connection|Connection [0-9a-f-]+ registered", re.I)
     CF_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-    SSH_URL_RE = re.compile(r"https://(?!dashboard\.|www\.)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:free\.pinggy\.net|pinggy-free\.link|pinggy\.link)", re.I)
+    SSH_URL_RE = re.compile(r"https://(?!dashboard\.|www\.)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:lhr\.life|free\.pinggy\.net|pinggy-free\.link|pinggy\.link)", re.I)
     NGROK_READY_RE = re.compile(r'msg="?started tunnel|url=https://', re.I)
     ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
     # Lines that must never reach the log in clear text
@@ -67,7 +67,8 @@ class TunnelManager:
         custom = (runtime.config.get("ngrok_path") or "").strip().strip('"')
         app_dir = Path(__file__).resolve().parent.parent
         cands = [Path(custom)] if custom else []
-        cands += [self.bin_dir / name, app_dir / name, app_dir.parent / name, Path.home() / "ngrok" / name]
+        cands += [self.bin_dir / name, self.bin_dir.parent / name, self.bin_dir.parent.parent / name,
+                  app_dir / name, app_dir.parent / name, Path.home() / "ngrok" / name]
         for c in cands:
             if c.is_file():
                 return str(c)
@@ -176,12 +177,13 @@ class TunnelManager:
 
     def _ssh_providers(self):
         null = "NUL" if IS_WIN else "/dev/null"
-        common = ["ssh", "-T", "-p", "443", "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={null}",
+        common = ["ssh", "-T", "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={null}",
                   "-o", "RequestTTY=no", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=20",
                   "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes"]
         return [
-            ("pinggy", common + [f"-R0:127.0.0.1:{self.port}", "free.pinggy.io"]),
-            ("localhost.run", common + ["-R", f"80:127.0.0.1:{self.port}", "nokey@localhost.run"]),
+            ("localhost.run", common + ["-p", "22", "-R", f"80:127.0.0.1:{self.port}", "nokey@localhost.run"]),
+            ("pinggy", common + ["-p", "443", f"-R0:127.0.0.1:{self.port}", "free.pinggy.io"]),
+            ("localhost.run-443", common + ["-p", "443", "-R", f"80:127.0.0.1:{self.port}", "nokey@localhost.run"]),
         ]
 
     # remembers which provider worked last time, so a PC where Cloudflare is blocked
@@ -249,7 +251,7 @@ class TunnelManager:
                 providers = self._ssh_providers()
                 pname, cmd = providers[ssh_idx % len(providers)]
                 self.provider = pname
-                activity.log("Tunnel", f"Starting {pname} tunnel (SSH over port 443)...")
+                activity.log("Tunnel", f"Starting {pname} tunnel (SSH)...")
                 ok = self._run_once(gen, cmd, f"ssh/{pname}", self.SSH_URL_RE, self.SSH_URL_RE, 45)
                 if ok:
                     self._save_pref(pname)

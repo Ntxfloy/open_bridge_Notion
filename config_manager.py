@@ -10,11 +10,13 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+# Frozen (PyInstaller) builds live in a temp folder; keep config/state next to the .exe instead.
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 CONFIG_FILE = Path(os.environ.get("NB_CONFIG_FILE", str(BASE_DIR / "config.json")))
 STATE_DIR = Path(os.environ.get("NB_STATE_DIR", str(BASE_DIR / "state")))
 
