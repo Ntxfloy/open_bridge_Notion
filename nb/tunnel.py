@@ -237,6 +237,57 @@ class TunnelManager:
                 elif not ok and ("ERR_NGROK_334" in self.last_error or "already online" in self.last_error):
                     self.last_error = "ngrok: this domain is already used by another ngrok process (close it)"
                 delay = 5 if ok else 20
+            elif mode == "vps":
+                host = (cfg.get("vps_host") or "").strip()
+                url = (cfg.get("public_url") or "").rstrip("/")
+                rport = int(cfg.get("vps_remote_port") or 18767)
+                key = (cfg.get("vps_key") or "").strip()
+                if not (have_ssh and host and url):
+                    self.status, self.last_error = "error", "vps mode needs ssh.exe, vps_host and public_url in config.json"
+                    activity.log("Tunnel", self.last_error, status="error")
+                    return
+                if not url.startswith("http"):
+                    url = "https://" + url
+                self.provider = "vps"
+                activity.log("Tunnel", f"Starting VPS SSH tunnel {url} -> {host}:{rport} -> 127.0.0.1:{self.port}...")
+                null = "NUL" if IS_WIN else "/dev/null"
+                cmd = ["ssh", "-N", "-T", "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={null}",
+                       "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                       "-o", "ConnectTimeout=10"]
+                if key:
+                    cmd += ["-i", key]
+                cmd += ["-R", f"127.0.0.1:{rport}:127.0.0.1:{self.port}", host]
+                self._tlog(f"=== START vps/ssh: {' '.join(cmd)}")
+                try:
+                    proc = self.proc = self._spawn(cmd)
+                except Exception as e:
+                    self.last_error = f"Failed to launch ssh: {e}"
+                    activity.log("Tunnel", self.last_error, status="error")
+                    delay = 5
+                else:
+                    # Wait briefly to verify ssh connected and bound the remote port
+                    online_marked = False
+                    t0 = time.time()
+                    while proc.poll() is None and self._gen == gen:
+                        if not online_marked and time.time() - t0 >= 2.0:
+                            online_marked = True
+                            self.public_url = url
+                            self.status = "online"
+                            self.last_error = ""
+                            activity.log("Tunnel", f"Online at {self.public_url} (vps/ssh)")
+                        time.sleep(0.5)
+                    err_out = ""
+                    try:
+                        err_out = (proc.stdout.read() or "").strip()
+                    except Exception:
+                        pass
+                    if err_out:
+                        self._tlog(err_out)
+                        self.last_error = err_out[-220:]
+                    if self.proc is proc:
+                        self.proc = None
+                    delay = 3 if online_marked else 10
             elif mode == "named":
                 exe, tok, url = self.cloudflared(), cfg.get("cloudflare_tunnel_token"), cfg.get("public_url")
                 if not (exe and tok and url):

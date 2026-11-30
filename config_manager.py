@@ -21,7 +21,7 @@ CONFIG_FILE = Path(os.environ.get("NB_CONFIG_FILE", str(BASE_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("NB_STATE_DIR", str(BASE_DIR / "state")))
 
 VALID_MODES = ("safe", "developer", "agent")
-VALID_TUNNEL_MODES = ("auto", "cloudflared", "pinggy", "ngrok", "named", "external", "none")
+VALID_TUNNEL_MODES = ("auto", "cloudflared", "pinggy", "ngrok", "named", "vps", "external", "none")
 VALID_CONFIRM = ("never", "dangerous", "always")
 VALID_SHELLS = ("auto", "pwsh", "powershell", "cmd", "bash", "sh")
 
@@ -70,10 +70,13 @@ def default_config() -> dict:
         "mode": "developer",         # safe | developer | agent
         "workspaces": {},            # alias -> absolute folder path
         "default_workspace": "",
-        "tunnel_mode": "auto",       # auto | cloudflared | pinggy | ngrok | named | external | none
+        "tunnel_mode": "auto",       # auto | cloudflared | pinggy | ngrok | named | vps | external | none
         "cloudflare_tunnel_token": "",
-        "public_url": "",            # for ngrok/named/external tunnels, e.g. https://name.ngrok-free.dev
+        "public_url": "",            # for ngrok/named/vps/external tunnels, e.g. https://185-179-154-40.sslip.io
         "ngrok_path": "",            # optional full path to ngrok.exe
+        "vps_host": "",              # for vps mode: user@host (SSH reverse tunnel)
+        "vps_remote_port": 18767,    # for vps mode: remote loopback port on VPS
+        "vps_key": "",               # for vps mode: path to SSH private key
         "allowed_hosts": [],         # extra Host headers accepted on the MCP port
         "allowed_origins": [],       # browser Origins accepted on the MCP port (normally none)
         "stateless_http": True,
@@ -196,6 +199,9 @@ def validate(raw: dict):
     out["cloudflare_tunnel_token"] = str(cfg.get("cloudflare_tunnel_token") or "")
     out["public_url"] = str(cfg.get("public_url") or "").rstrip("/")
     out["ngrok_path"] = str(cfg.get("ngrok_path") or "")
+    out["vps_host"] = str(cfg.get("vps_host") or "").strip()
+    out["vps_remote_port"] = _as_int(cfg.get("vps_remote_port"), d["vps_remote_port"], 1024, 65535)
+    out["vps_key"] = str(cfg.get("vps_key") or "").strip()
     out["allowed_hosts"] = _as_str_list(cfg.get("allowed_hosts"), [])
     out["allowed_origins"] = _as_str_list(cfg.get("allowed_origins"), [])
     out["stateless_http"] = bool(cfg.get("stateless_http", d["stateless_http"]))
