@@ -1437,7 +1437,7 @@ def _public_base() -> str:
 @tool("read", "Public file URL (images/PDF)", ro=True)
 def get_file_url(path: Annotated[str, Field(description="Workspace file path (e.g. _BRAIN/renders/sheet1.png or @alias/file.pdf)")]) -> str:
     """Create a secret HTTPS capability URL for a workspace file (PNG/JPG/PDF/etc.) valid for 24h so AI clients and subagents can view it directly."""
-    p = paths.resolve(path)
+    p = paths.resolve(path).path
     if not p.is_file():
         raise FileNotFoundError(f"Not a file: {path}")
     tok, name, mime = fileshare.share_path(p)
@@ -1450,30 +1450,25 @@ def get_file_url(path: Annotated[str, Field(description="Workspace file path (e.
 def take_screenshot(monitor: Annotated[int, Field(description="1 = primary monitor, 0 = all monitors")] = 1,
                     max_width: int = 1600) -> list:
     """Capture the screen and return both a direct HTTPS URL (for clients that cannot display inline MCP images) and the image itself. Agent mode only."""
+    from PIL import Image as PILImage
+    import io
+    img = None
     try:
         import mss
-        import mss.tools
-    except ImportError:
-        raise RuntimeError("Screenshots need the 'mss' package: pip install mss")
-    with mss.mss() as sct:
-        mons = sct.monitors
-        idx = monitor if 0 <= monitor < len(mons) else 1
-        shot = sct.grab(mons[idx])
-        try:
-            from PIL import Image as PILImage
-            import io
+        with mss.mss() as sct:
+            mons = sct.monitors
+            idx = monitor if 0 <= monitor < len(mons) else 1
+            shot = sct.grab(mons[idx])
             img = PILImage.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-            w = max(320, min(int(max_width), 3840))
-            if img.width > w:
-                img = img.resize((w, int(img.height * w / img.width)), PILImage.LANCZOS)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, optimize=True)
-            raw = buf.getvalue()
-            tok, name, _ = fileshare.share_bytes(raw, f"screenshot_{int(time.time())}.jpg", "image/jpeg")
-            url = f"{_public_base()}/files/{tok}/{name}"
-            return [f"Screenshot URL ({img.width}x{img.height}): {url}", Image(data=raw, format="jpeg")]
-        except ImportError:
-            raw = mss.tools.to_png(shot.rgb, shot.size)
-            tok, name, _ = fileshare.share_bytes(raw, f"screenshot_{int(time.time())}.png", "image/png")
-            url = f"{_public_base()}/files/{tok}/{name}"
-            return [f"Screenshot URL ({shot.width}x{shot.height}): {url}", Image(data=raw, format="png")]
+    except Exception:
+        from PIL import ImageGrab
+        img = ImageGrab.grab(all_screens=(monitor == 0))
+    w = max(320, min(int(max_width), 3840))
+    if img.width > w:
+        img = img.resize((w, int(img.height * w / img.width)), PILImage.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85, optimize=True)
+    raw = buf.getvalue()
+    tok, name, _ = fileshare.share_bytes(raw, f"screenshot_{int(time.time())}.jpg", "image/jpeg")
+    url = f"{_public_base()}/files/{tok}/{name}"
+    return [f"Screenshot URL ({img.width}x{img.height}): {url}", Image(data=raw, format="jpeg")]
