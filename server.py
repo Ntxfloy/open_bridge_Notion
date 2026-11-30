@@ -172,6 +172,8 @@ class McpGuard:
 
         if path == "/healthz":
             return await reply(200, "ok")
+        if path == "/hello":
+            return await reply(404, "not found")
 
         host = hdrs.get(b"host", "").lower()
         if host not in self._hosts():

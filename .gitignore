@@ -25,3 +25,4 @@ scripts/
 build/
 dist/
 *.spec
+clickup-on-steroids/
