@@ -308,6 +308,12 @@ const TOOLS: &[Spec] = &[
         "path!:s output_path!:s format:s dpi:i expected_sha256:s",
         false,
     ),
+    (
+        "kompas_edit_copy",
+        "Preview (dry_run=true) or edit roughness, spec_cell, or stamp_cell (cell_id) in a NEW CDW/SPW copy with readback verification and undo.",
+        "path!:s kind!:s old_text:s new_text:s output_path:s dry_run:b expected_sha256:s view_number:i reference:i description:i row_index:i column_type:i cell_id:i",
+        false,
+    ),
 ];
 fn fields(spec: &Spec) -> impl Iterator<Item = (&'static str, &'static str, bool)> {
     spec.2.split_whitespace().map(|part| {
@@ -932,7 +938,7 @@ fn config_types(body: &V) -> Result<()> {
     for (key, value) in fields {
         let valid = match key.as_str() {
             "mode" | "tunnel_mode" | "public_url" | "vps_host" | "vps_key" => value.is_string(),
-            "allow_screen_capture" | "open_dashboard_on_start" => value.is_boolean(),
+            "allow_screen_capture" | "open_dashboard_on_start" | "kompas_live" => value.is_boolean(),
             "vps_remote_port" => value.as_u64().is_some_and(|n| (1024..=65535).contains(&n)),
             _ => false,
         };
@@ -1042,6 +1048,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 "vps_key": s(&c.app.cfg, "vps_key", ""),
                 "allow_screen_capture": c.app.cfg["allow_screen_capture"] == true,
                 "open_dashboard_on_start": c.app.cfg["open_dashboard_on_start"] == true,
+                "kompas_live": c.app.cfg["kompas_live"] == true,
             });
             let cfg_path = c
                 .app
@@ -1118,6 +1125,10 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
             if let Some(v) = body.get("open_dashboard_on_start").and_then(V::as_bool) {
                 cfg["open_dashboard_on_start"] = V::Bool(v);
                 changes.push(format!("open_dash={v}"));
+            }
+            if let Some(v) = body.get("kompas_live").and_then(V::as_bool) {
+                cfg["kompas_live"] = V::Bool(v);
+                changes.push(format!("kompas_live={v}"));
             }
             if let Some(v) = body.get("tunnel_mode").and_then(V::as_str) {
                 if !matches!(v, "none" | "external" | "vps") {
@@ -1643,7 +1654,7 @@ fn self_test() -> Result<()> {
     fs::write(&cfg, serde_json::to_vec(&conf)?)?;
     let mut c = Core::new(settings(&cfg)?)?;
     ensure!(
-        c.list().len() == if cfg!(feature = "kompas") { 47 } else { 42 },
+        c.list().len() == if cfg!(feature = "kompas") { 48 } else { 42 },
         "catalog mismatch"
     );
     let a = c.call(

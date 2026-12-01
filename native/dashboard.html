@@ -584,6 +584,10 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
       </div>
       <div class="toggles">
         <label class="toggle-row">
+          <span>Живой КОМПАС-3D <small>Разрешить чтение, экспорт и правку копий CDW/SPW</small></span>
+          <input type="checkbox" class="switch" id="chkKompas">
+        </label>
+        <label class="toggle-row">
           <span>Скриншоты экрана <small>Разрешить инструмент <code>take_screenshot</code></small></span>
           <input type="checkbox" class="switch" id="chkScreen">
         </label>
@@ -667,7 +671,8 @@ function paintSetting(key, value) {
       el.querySelector('input').checked = selected;
     });
   } else {
-    $(key === 'allow_screen_capture' ? '#chkScreen' : '#chkOpenDash').checked = !!value;
+    const id = key === 'allow_screen_capture' ? '#chkScreen' : (key === 'kompas_live' ? '#chkKompas' : '#chkOpenDash');
+    $(id).checked = !!value;
   }
 }
 
@@ -814,7 +819,7 @@ async function loadStatus() {
       $('#vpsKey').value = cfg.vps_key || '';
     }
 
-    for (const [key,value] of Object.entries({mode:st.mode || 'safe', allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
+    for (const [key,value] of Object.entries({mode:st.mode || 'safe', kompas_live:!!cfg.kompas_live, allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
       if (!saving.has(key)) { lastSaved[key] = value; paintSetting(key,value); }
     }
 
@@ -1083,6 +1088,7 @@ async function saveSetting(key,value,controls) {
   }
 }
 $('#modeList').addEventListener('change', ev => saveSetting('mode',ev.target.value,[...document.querySelectorAll('input[name="mode"]')]));
+$('#chkKompas').onchange = ev => saveSetting('kompas_live',ev.target.checked,[ev.target]);
 $('#chkScreen').onchange = ev => saveSetting('allow_screen_capture',ev.target.checked,[ev.target]);
 $('#chkOpenDash').onchange = ev => saveSetting('open_dashboard_on_start',ev.target.checked,[ev.target]);
 

@@ -329,6 +329,114 @@ mod win {
         }
         Ok(BSTR::try_from(&v)?.to_string())
     }
+    fn set_txt(o: &IDispatch, n: &str, val: &str) -> Result<()> {
+        let v = invoke(o, n, vec![], false)?;
+        if let Ok(t) = object(&v) {
+            invoke(&t, "Str", vec![val.into()], true)?;
+        } else {
+            invoke(o, n, vec![val.into()], true)?;
+        }
+        Ok(())
+    }
+    fn edit_target(
+        d: &Open,
+        ty: &Types,
+        spw: bool,
+        kind: &str,
+        a: &V,
+        apply_new: Option<&str>,
+    ) -> Result<String> {
+        match kind {
+            "roughness" => {
+                ensure!(!spw, "roughness edit requires a .cdw drawing");
+                let view_num = num(a, "view_number", 0, i32::MAX as u64)? as i32;
+                let ref_id = num(a, "reference", 0, i32::MAX as u64)? as i32;
+                let vs = views(&d.doc, ty)?;
+                let nv = int(&vs, "Count")?;
+                let mut found_view = None;
+                for i in 0..nv {
+                    let v = ty.cast(&item(&vs, i)?, "IView")?;
+                    if int(&v, "Number")? == view_num {
+                        found_view = Some(v);
+                        break;
+                    }
+                }
+                let view = found_view.context("view_number not found in drawing")?;
+                let sc = ty.cast(&view, "ISymbols2DContainer")?;
+                let rr = ob(&sc, "Roughs")?;
+                let nr = int(&rr, "Count")?;
+                let mut matches = vec![];
+                for j in 0..nr {
+                    let r = ty.cast(&item(&rr, j)?, "IRough")?;
+                    if int(&r, "Reference")? == ref_id {
+                        matches.push(r);
+                    }
+                }
+                ensure!(
+                    matches.len() == 1,
+                    "expected exactly one roughness with reference {ref_id} in view {view_num}"
+                );
+                let obj = &matches[0];
+                let param = ty.cast(obj, "IRoughParams")?;
+                let cur = txt(&param, "RoughParamText")?;
+                if let Some(new_val) = apply_new {
+                    set_txt(&param, "RoughParamText", new_val)?;
+                    invoke(obj, "Update", vec![], false)?;
+                }
+                Ok(cur)
+            }
+            "spec_cell" => {
+                ensure!(spw, "spec_cell edit requires a .spw specification");
+                let desc = num(a, "description", 0, 255)?;
+                let row_idx = num(a, "row_index", 0, i32::MAX as u64)? as i32;
+                let col_type = num(a, "column_type", 0, i32::MAX as u64)? as i32;
+                let objs = base_objects(&d.doc, ty, desc)?;
+                let n = int(&objs, "Count")?;
+                ensure!(row_idx < n, "row_index out of range");
+                let raw = item(&objs, row_idx)?;
+                let obj = ty.cast(&raw, "ISpecificationBaseObject").unwrap_or(raw);
+                let cs = cols(&obj, ty)?;
+                let nc = int(&cs, "Count")?;
+                let mut matches = vec![];
+                for j in 0..nc {
+                    let c = item(&cs, j)?;
+                    if int(&c, "ColumnType")? == col_type {
+                        matches.push(c);
+                    }
+                }
+                ensure!(
+                    matches.len() == 1,
+                    "expected exactly one column with column_type {col_type} in row {row_idx}"
+                );
+                let col = &matches[0];
+                let cur = txt(col, "Text")?;
+                if let Some(new_val) = apply_new {
+                    set_txt(col, "Text", new_val)?;
+                    invoke(&obj, "Update", vec![], false)?;
+                }
+                Ok(cur)
+            }
+            "stamp_cell" => {
+                let sheet_idx = num(a, "view_number", 0, 255)? as i32;
+                let cell_id = num(a, "cell_id", 0, i32::MAX as u64)? as i32;
+                ensure!(cell_id > 0, "cell_id > 0 required for stamp_cell");
+                let base = d.base.as_ref().context("base document unavailable")?;
+                let sheets = ob(base, "LayoutSheets")?;
+                let ns = int(&sheets, "Count")?;
+                ensure!(sheet_idx < ns, "sheet index out of range");
+                let sheet = item(&sheets, sheet_idx)?;
+                let stamp = ob(&sheet, "Stamp")?;
+                let text = object(&invoke(&stamp, "Text", vec![cell_id.into()], false)?)?;
+                let cur = BSTR::try_from(&invoke(&text, "Str", vec![], false)?)?.to_string();
+                if let Some(new_val) = apply_new {
+                    invoke(&text, "Str", vec![new_val.into()], true)?;
+                    invoke(&stamp, "Update", vec![], false)?;
+                }
+                Ok(cur)
+            }
+            _ => bail!("kind must be roughness, spec_cell, or stamp_cell"),
+        }
+    }
     struct Open {
         base: Option<IDispatch>,
         doc: IDispatch,
@@ -462,10 +570,22 @@ mod win {
         let exp = s(a, "expected_sha256", "");
         ensure!(exp.is_empty() || sha == exp, "source changed");
         let fmt = s(a, "format", "pdf");
-        let publish = name == "kompas_export";
+        let dry_run = name == "kompas_edit_copy"
+            && a.get("dry_run").and_then(V::as_bool).unwrap_or(true);
+        let publish = name == "kompas_export" || (name == "kompas_edit_copy" && !dry_run);
+        if name == "kompas_edit_copy" && !dry_run {
+            ensure!(
+                !exp.is_empty() && exp == sha,
+                "expected_sha256 matching source required when dry_run=false"
+            );
+        }
         let dst = if publish {
             let p = app.resolve(req(a, "output_path")?, true)?;
-            let extension = fmt;
+            let extension = if name == "kompas_edit_copy" {
+                ext.as_str()
+            } else {
+                fmt
+            };
             ensure!(
                 p.path
                     .extension()
@@ -562,6 +682,64 @@ mod win {
                 ensure!(ok, "native converter returned failure");
                 json!({"format":fmt,"converted":true})
             }
+            "kompas_edit_copy" => {
+                let kind = req(a, "kind")?;
+                let old_text = s(a, "old_text", "");
+                let new_text = s(a, "new_text", "");
+                ensure!(
+                    !old_text.contains(['\r', '\n']) && !new_text.contains(['\r', '\n']),
+                    "single-line text only"
+                );
+                ensure!(
+                    old_text.len() <= 512 && new_text.len() <= 512,
+                    "text too long (max 512 bytes)"
+                );
+                if !dry_run {
+                    ensure!(
+                        old_text != new_text,
+                        "old_text and new_text must differ when dry_run=false"
+                    );
+                }
+                let d = Open::new(&api, &ty, &work, spw, dry_run)?;
+                let cur = edit_target(&d, &ty, spw, kind, a, None)?;
+                if dry_run {
+                    d.close()?;
+                    json!({
+                        "dry_run": true,
+                        "kind": kind,
+                        "observed": cur,
+                        "old_text": old_text,
+                        "new_text": new_text,
+                        "matches": old_text.is_empty() || cur == old_text,
+                        "reopened": false
+                    })
+                } else {
+                    ensure!(
+                        cur == old_text,
+                        "old_text does not match current value ({cur:?}); nothing published"
+                    );
+                    edit_target(&d, &ty, spw, kind, a, Some(new_text))?;
+                    if let Some(base) = &d.base {
+                        invoke(base, "Save", vec![], false)?;
+                    }
+                    d.close()?;
+                    let verify = Open::new(&api, &ty, &work, spw, true)?;
+                    let observed = edit_target(&verify, &ty, spw, kind, a, None)?;
+                    verify.close()?;
+                    ensure!(
+                        observed == new_text,
+                        "saved copy did not pass reopened readback ({observed:?})"
+                    );
+                    json!({
+                        "dry_run": false,
+                        "kind": kind,
+                        "old": cur,
+                        "new": new_text,
+                        "observed": observed,
+                        "reopened": true
+                    })
+                }
+            }
             _ => bail!("unknown KOMPAS operation"),
         };
         ensure!(
@@ -576,7 +754,8 @@ mod win {
         result["source"] = json!(src.label);
         result["source_sha256"] = json!(sha);
         if let Some(dst) = dst {
-            let data = project::read(&out, project::MAX)?;
+            let src_out = if name == "kompas_edit_copy" { &work } else { &out };
+            let data = project::read(src_out, project::MAX)?;
             ensure!(!data.is_empty(), "empty CAD output");
             if name == "kompas_export" {
                 if fmt == "pdf" {

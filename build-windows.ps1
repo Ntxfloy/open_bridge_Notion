@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param([switch]$WithKompas,[switch]$Test,[switch]$Package)
 $ErrorActionPreference='Stop'
-if($WithKompas -and $Package){throw 'The published core EXE intentionally has no CAD feature. Build optional CAD without -Package.'}
 $target='x86_64-pc-windows-msvc'
 $previousFlags=$env:CARGO_ENCODED_RUSTFLAGS
 $previousCL=$env:CL; $previousCFLAGS=$env:CFLAGS_x86_64_pc_windows_msvc

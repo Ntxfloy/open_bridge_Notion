@@ -101,12 +101,15 @@ fn native_exe_stdio_undo_and_resume_after_restart() {
     ] {
         assert!(tools.iter().any(|t| t["name"] == n), "missing {n}");
     }
-    assert_eq!(tools.len(), if cfg!(feature = "kompas") { 47 } else { 42 });
+    assert_eq!(tools.len(), if cfg!(feature = "kompas") { 48 } else { 42 });
     assert_eq!(
         tools.iter().any(|t| t["name"] == "kompas_document_info"),
         cfg!(feature = "kompas")
     );
-    assert!(!tools.iter().any(|t| t["name"] == "kompas_edit_copy"));
+    assert_eq!(
+        tools.iter().any(|t| t["name"] == "kompas_edit_copy"),
+        cfg!(feature = "kompas")
+    );
     result(&x[2]);
     assert_eq!(result(&x[3])["revision"], 1);
     let id = result(&x[4])["change_id"].as_u64().unwrap();
