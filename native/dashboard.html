@@ -584,6 +584,10 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
       </div>
       <div class="toggles">
         <label class="toggle-row">
+          <span>Свободный терминал <small>Разрешить любые команды PowerShell / Python в <code>run_command</code></small></span>
+          <input type="checkbox" class="switch" id="chkShell">
+        </label>
+        <label class="toggle-row">
           <span>Живой КОМПАС-3D <small>Разрешить чтение, экспорт и правку копий CDW/SPW</small></span>
           <input type="checkbox" class="switch" id="chkKompas">
         </label>
@@ -671,7 +675,7 @@ function paintSetting(key, value) {
       el.querySelector('input').checked = selected;
     });
   } else {
-    const id = key === 'allow_screen_capture' ? '#chkScreen' : (key === 'kompas_live' ? '#chkKompas' : '#chkOpenDash');
+    const id = key === 'allow_screen_capture' ? '#chkScreen' : (key === 'kompas_live' ? '#chkKompas' : (key === 'allow_shell' ? '#chkShell' : '#chkOpenDash'));
     $(id).checked = !!value;
   }
 }
@@ -819,7 +823,7 @@ async function loadStatus() {
       $('#vpsKey').value = cfg.vps_key || '';
     }
 
-    for (const [key,value] of Object.entries({mode:st.mode || 'safe', kompas_live:!!cfg.kompas_live, allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
+    for (const [key,value] of Object.entries({mode:st.mode || 'safe', allow_shell:!!cfg.allow_shell, kompas_live:!!cfg.kompas_live, allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
       if (!saving.has(key)) { lastSaved[key] = value; paintSetting(key,value); }
     }
 
@@ -1088,6 +1092,7 @@ async function saveSetting(key,value,controls) {
   }
 }
 $('#modeList').addEventListener('change', ev => saveSetting('mode',ev.target.value,[...document.querySelectorAll('input[name="mode"]')]));
+$('#chkShell').onchange = ev => saveSetting('allow_shell',ev.target.checked,[ev.target]);
 $('#chkKompas').onchange = ev => saveSetting('kompas_live',ev.target.checked,[ev.target]);
 $('#chkScreen').onchange = ev => saveSetting('allow_screen_capture',ev.target.checked,[ev.target]);
 $('#chkOpenDash').onchange = ev => saveSetting('open_dashboard_on_start',ev.target.checked,[ev.target]);

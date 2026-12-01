@@ -232,13 +232,13 @@ const TOOLS: &[Spec] = &[
     ),
     (
         "run_command",
-        "Run one named operator-configured project recipe; not a remote shell.",
+        "Run a configured project recipe or, when allow_shell=true, any PowerShell/Python command in cwd.",
         "command!:s cwd:s timeout_sec:i max_output_chars:i",
         false,
     ),
     (
         "start_process",
-        "Start one named, bounded project recipe in a managed process group.",
+        "Start a configured recipe or, when allow_shell=true, any background command in a managed process group.",
         "command!:s cwd:s name:s wait_seconds:n timeout_sec:i",
         false,
     ),
@@ -514,7 +514,8 @@ impl Core {
             .collect()
     }
     fn status(&self) -> V {
-        json!({"name":"Open Notion Bridge Rust","version":VER,"implementation":"rust","python_runtime":false,"kompas_compiled":cfg!(feature="kompas"),"tools":self.list().len(),"mode":self.app.mode,"workspaces":self.app.roots.keys().collect::<Vec<_>>(),"read_only":self.app.ro,"default_workspace":self.app.default,"transport":["streamable-http","legacy-sse","stdio"],"tunnel":self.tunnel.lock().unwrap_or_else(|e|e.into_inner()).clone(),"recipe_execution":"configured project tasks only","state_format":"native-v1"})
+        let shell_on = self.app.cfg["allow_shell"] == true;
+        json!({"name":"Open Notion Bridge Rust","version":VER,"implementation":"rust","python_runtime":false,"kompas_compiled":cfg!(feature="kompas"),"kompas_live":self.app.cfg["kompas_live"]==true,"allow_shell":shell_on,"tools":self.list().len(),"mode":self.app.mode,"workspaces":self.app.roots.keys().collect::<Vec<_>>(),"read_only":self.app.ro,"default_workspace":self.app.default,"transport":["streamable-http","legacy-sse","stdio"],"tunnel":self.tunnel.lock().unwrap_or_else(|e|e.into_inner()).clone(),"recipe_execution":if shell_on{"PowerShell / arbitrary commands enabled"}else{"configured project tasks only"},"state_format":"native-v1"})
     }
     fn share(&mut self, a: &V, screenshot: bool) -> Result<V> {
         self.shares.retain(|_, sh| sh.expires > Instant::now());
@@ -938,7 +939,7 @@ fn config_types(body: &V) -> Result<()> {
     for (key, value) in fields {
         let valid = match key.as_str() {
             "mode" | "tunnel_mode" | "public_url" | "vps_host" | "vps_key" => value.is_string(),
-            "allow_screen_capture" | "open_dashboard_on_start" | "kompas_live" => value.is_boolean(),
+            "allow_screen_capture" | "open_dashboard_on_start" | "kompas_live" | "allow_shell" => value.is_boolean(),
             "vps_remote_port" => value.as_u64().is_some_and(|n| (1024..=65535).contains(&n)),
             _ => false,
         };
@@ -1049,6 +1050,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 "allow_screen_capture": c.app.cfg["allow_screen_capture"] == true,
                 "open_dashboard_on_start": c.app.cfg["open_dashboard_on_start"] == true,
                 "kompas_live": c.app.cfg["kompas_live"] == true,
+                "allow_shell": c.app.cfg["allow_shell"] == true,
             });
             let cfg_path = c
                 .app
@@ -1129,6 +1131,10 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
             if let Some(v) = body.get("kompas_live").and_then(V::as_bool) {
                 cfg["kompas_live"] = V::Bool(v);
                 changes.push(format!("kompas_live={v}"));
+            }
+            if let Some(v) = body.get("allow_shell").and_then(V::as_bool) {
+                cfg["allow_shell"] = V::Bool(v);
+                changes.push(format!("allow_shell={v}"));
             }
             if let Some(v) = body.get("tunnel_mode").and_then(V::as_str) {
                 if !matches!(v, "none" | "external" | "vps") {

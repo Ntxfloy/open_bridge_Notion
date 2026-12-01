@@ -623,8 +623,9 @@ impl Tasks {
             if name == "send_process_input" {
                 app.allows_write()?;
                 let text = req(a, "text")?;
+                let shell_ok = app.cfg["allow_shell"] == true;
                 ensure!(
-                    task.status.is_none() && task.choices.iter().any(|s| s == text),
+                    task.status.is_none() && (shell_ok || task.choices.iter().any(|s| s == text)),
                     "input not one of the operator-approved replies"
                 );
                 let pipe = task.child.stdin.as_mut().context("stdin is closed")?;
@@ -655,39 +656,77 @@ impl Tasks {
             "external programs disabled with reference workspaces"
         );
         let label = req(a, "command")?;
-        ensure!(
-            label.len() <= 100,
-            "select a configured build recipe, not shell text"
-        );
+        let shell_ok = app.cfg["allow_shell"] == true;
         let recipe = &app.cfg["recipes"][label];
-        ensure!(
-            recipe.is_object(),
-            "unknown recipe: configure named build/test tasks locally; raw shell is not accepted"
-        );
-        let exe = req(recipe, "program")?;
-        let base = Path::new(exe)
-            .file_stem()
-            .and_then(|x| x.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        ensure!(
-            matches!(
-                base.as_str(),
-                "cargo" | "rustfmt" | "ctest" | "cmake" | "dotnet" | "tectonic"
-            ),
-            "unsupported project tool"
-        );
-        let args = strings(recipe, "args")?;
         let cwd = app.resolve(s(a, "cwd", "."), false)?;
         ensure!(cwd.path.is_dir(), "not a working directory");
-        let mut cmd = Command::new(exe);
-        cmd.args(args).current_dir(cwd.path);
-        let secs = num(recipe, "timeout_sec", 120, 1800)?
-            .min(num(a, "timeout_sec", 1800, 1800)?)
-            .max(1) as u64;
+        let (mut cmd, secs, choices, disp_name) = if recipe.is_object() {
+            ensure!(
+                label.len() <= 100,
+                "select a configured build recipe, not shell text"
+            );
+            let exe = req(recipe, "program")?;
+            let base = Path::new(exe)
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            ensure!(
+                matches!(
+                    base.as_str(),
+                    "cargo" | "rustfmt" | "ctest" | "cmake" | "dotnet" | "tectonic"
+                ),
+                "unsupported project tool"
+            );
+            let args = strings(recipe, "args")?;
+            let mut c = Command::new(exe);
+            c.args(args).current_dir(&cwd.path);
+            let sec = num(recipe, "timeout_sec", 120, 1800)?
+                .min(num(a, "timeout_sec", 1800, 1800)?)
+                .max(1) as u64;
+            let ch = recipe["stdin_choices"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .filter_map(V::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (c, sec, ch, label.to_owned())
+        } else if shell_ok {
+            ensure!(
+                !label.trim().is_empty() && label.len() <= 32768,
+                "command must be 1..32768 bytes"
+            );
+            #[cfg(windows)]
+            let mut c = {
+                let mut p = Command::new("powershell.exe");
+                p.args(["-NoProfile", "-NonInteractive", "-Command", label]);
+                p
+            };
+            #[cfg(not(windows))]
+            let mut c = {
+                let mut p = Command::new("sh");
+                p.args(["-lc", label]);
+                p
+            };
+            c.current_dir(&cwd.path);
+            let sec = num(a, "timeout_sec", 120, 1800)?.max(1) as u64;
+            let short: String = label.chars().take(80).collect();
+            (c, sec, vec![], short)
+        } else {
+            ensure!(
+                label.len() <= 100,
+                "select a configured build recipe, not shell text"
+            );
+            bail!(
+                "unknown recipe: configure named build/test tasks locally or enable allow_shell=true"
+            );
+        };
         if name == "run_command" {
             let (rc, o, e, tr) = capture(cmd, secs, num(a, "max_output_chars", 30000, 100000)?)?;
-            return Ok(json!({"recipe":label,"exit_code":rc,"stdout":o,"stderr":e,"truncated":tr}));
+            return Ok(json!({"command":disp_name,"exit_code":rc,"stdout":o,"stderr":e,"truncated":tr}));
         }
         ensure!(name == "start_process", "unknown process operation");
         self.table
@@ -696,16 +735,7 @@ impl Tasks {
             self.table.len() < 64 && self.table.values().filter(|t| t.status.is_none()).count() < 8,
             "managed task limit"
         );
-        let choices = recipe["stdin_choices"]
-            .as_array()
-            .map(|v| {
-                v.iter()
-                    .filter_map(V::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        cmd.stdin(if choices.is_empty() {
+        cmd.stdin(if choices.is_empty() && !shell_ok {
             Stdio::null()
         } else {
             Stdio::piped()
@@ -743,7 +773,7 @@ impl Tasks {
                 start: Instant::now(),
                 timeout: secs,
                 choices,
-                name: label.into(),
+                name: disp_name,
                 read_at: 0,
                 status: None,
             },
