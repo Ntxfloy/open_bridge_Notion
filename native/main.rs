@@ -618,8 +618,7 @@ impl Core {
                 "latex_build" => self.app.latex(a),
                 #[cfg(feature = "kompas")]
                 _ if n.starts_with("kompas_") => cad::handle(&self.app, n, a),
-                _ if n.starts_with("git_") => os::git(&self.app, n, a),
-                _ => self.app.files(n, a),
+                _ => os_or_files(&mut self.app, n, a),
             }
         })();
         let ms = t0.elapsed().as_millis() as u64;
@@ -648,6 +647,9 @@ impl Core {
         }
         Ok(())
     }
+}
+fn os_or_files(app: &App, n: &str, a: &V) -> Result<V> {
+    if n.starts_with("git_") { os::git(app, n, a) } else { app.files(n, a) }
 }
 fn effective_public(cfg: &V) -> String {
     if matches!(s(cfg, "tunnel_mode", "none"), "none" | "") { String::new() }
@@ -1273,7 +1275,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 _ => return resp(req, 400, json!({"error":"unknown action"})),
             }
             if let Err(e) = c.app.update_cfg(cfg) {
-                return resp(req, 400, json!({"error": format!("{e:#}"}));
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
             }
             c.log_activity("config", "workspaces", detail, true, 0, None);
             resp(req, 200, json!({"ok": true}));
@@ -1297,7 +1299,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
             let c = core.lock().unwrap_or_else(|e| e.into_inner());
             match c.app.files("list_changes", &json!({"limit": 40})) {
                 Ok(v) => resp(req, 200, v),
-                Err(e) => resp(req, 500, json!({"error": format!("{e:#}")})),
+                Err(e) => resp(req, 500, json!({"error": format!("{e:#}"})),
             }
         }
         (Method::Post, "/api/undo") => {
