@@ -408,16 +408,12 @@ fn arg_summary(a: &V) -> String {
     if obj.is_empty() {
         return String::new();
     }
-    let mut parts = Vec::new();
-    for (k, v) in obj.iter().take(4) {
-        let mut s = match v {
-            V::String(x) => x.replace(['\r', '\n'], " "),
-            _ => v.to_string(),
-        };
-        if s.chars().count() > 60 {
-            s = s.chars().take(57).collect::<String>() + "…";
+    // A truncated string is still private data. Only these typed flags belong in a durable log.
+    let mut parts = vec![format!("args={}", obj.len())];
+    for k in ["dry_run", "stat_only", "staged", "recursive"] {
+        if let Some(value) = obj.get(k).and_then(V::as_bool) {
+            parts.push(format!("{k}={value}"));
         }
-        parts.push(format!("{k}={s}"));
     }
     parts.join(", ")
 }
@@ -447,9 +443,7 @@ fn percent(b: &[u8]) -> String {
 impl Core {
     fn new(app: App) -> Result<Self> {
         let port = port(&app.cfg, "mcp_port", 8877)?;
-        let public = s(&app.cfg, "public_url", "")
-            .trim_end_matches('/')
-            .to_owned();
+        let public = effective_public(&app.cfg);
         ensure!(
             public.is_empty() || valid_https(&public),
             "public_url must be an HTTPS origin without credentials, paths or query"
@@ -606,7 +600,11 @@ impl Core {
             match n {
                 "get_status" => Ok(self.status()),
                 "save_checkpoint" | "record_check" | "resume_work" => self.app.handoff(n, a),
-                "read_document" => self.app.document(a),
+                "read_document" => {
+                    let mut result = self.app.document(a)?;
+                    annotate_pdf_text(&mut result, a);
+                    Ok(result)
+                }
                 "get_outline" | "find_references" | "find_symbol" | "replace_symbol" => {
                     self.app.navigation(n, a)
                 }
@@ -625,13 +623,51 @@ impl Core {
             }
         })();
         let ms = t0.elapsed().as_millis() as u64;
-        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
-        self.events.push_back((n.to_string(), res.is_ok()));
+        let err_msg = res.is_err().then(|| "Подробности ошибки переданы вызывающему клиенту.".into());
+        let audit_name = TOOLS.iter().find(|sp| sp.0 == n).map_or("unknown_tool", |sp| sp.0);
+        self.events.push_back((audit_name.to_string(), res.is_ok()));
         if self.events.len() > 80 {
             self.events.pop_front();
         }
-        self.log_activity("tool", n, detail, res.is_ok(), ms, err_msg);
+        self.log_activity("tool", audit_name, detail, res.is_ok(), ms, err_msg);
         res
+    }
+    fn apply_live_config(&mut self, cfg: V, policy: &Policy, restart: bool) -> Result<()> {
+        let public = effective_public(&cfg);
+        ensure!(public.is_empty() || valid_https(&public), "invalid public HTTPS origin");
+        let auth = Policy::auth_for(&cfg, self.port, &public)?;
+        let plan = if restart { Some(os::prepare_tunnel(&cfg)?) } else { None };
+        // No mutation of disk, authentication or tunnel generation before all validation succeeds.
+        let mut guard = policy.auth.write().unwrap_or_else(|e| e.into_inner());
+        self.app.update_cfg(cfg)?;
+        self.public = public;
+        *guard = auth;
+        drop(guard);
+        if let Some(plan) = plan {
+            os::activate_tunnel(plan, self.port, self.tunnel.clone(), self.tunnel_epoch.clone());
+        }
+        Ok(())
+    }
+}
+fn effective_public(cfg: &V) -> String {
+    if matches!(s(cfg, "tunnel_mode", "none"), "none" | "") { String::new() }
+    else { s(cfg, "public_url", "").trim_end_matches('/').to_owned() }
+}
+/// The reader adds a page label even if a PDF page has no extractable text.
+/// Annotate only a complete, explicitly requested single page; never infer it from a truncated excerpt.
+fn annotate_pdf_text(out: &mut V, args: &V) {
+    if !s(args, "path", "").to_ascii_lowercase().ends_with(".pdf")
+        || args.get("offset_chars").and_then(V::as_u64).unwrap_or(0) != 0 { return; }
+    let sel = s(args, "pages", "").trim();
+    let (lo, hi) = sel.split_once('-').unwrap_or((sel, sel));
+    let (Ok(page), Ok(end)) = (lo.trim().parse::<u32>(), hi.trim().parse::<u32>()) else { return };
+    if page == 0 || page != end { return; }
+    let Some(text) = out.get("text").and_then(V::as_str) else { return };
+    if out.get("total_chars").and_then(V::as_u64) == Some(text.chars().count() as u64)
+        && text.trim() == format!("[page {page}]") {
+        out["extraction_status"] = json!("no_extractable_text");
+        out["page"] = json!(page);
+        out["note"] = json!("Текстовый слой не дал текста. Это не значит, что лист пуст: проверьте оттиск или используйте OCR.");
     }
 }
 fn port(cfg: &V, k: &str, d: u16) -> Result<u16> {
@@ -785,24 +821,25 @@ fn local_hosts(port: u16) -> Vec<String> {
         .collect()
 }
 impl Policy {
-    fn build_auth(c: &Core) -> Result<PolicyAuth> {
-        let token = req(&c.app.cfg, "token")?.to_owned();
+    fn auth_for(cfg: &V, port: u16, public: &str) -> Result<PolicyAuth> {
+        let token = req(cfg, "token")?.to_owned();
         ensure!(
             token.len() >= 24
                 && token.len() <= 256
                 && !token.chars().any(|x| x.is_whitespace() || x.is_control()),
             "HTTP requires a private bearer token, 24..256 characters"
         );
-        let mut hosts = local_hosts(c.port);
+        let mut hosts = local_hosts(port);
         let mut origins = hosts
             .iter()
             .map(|h| format!("http://{h}"))
             .collect::<Vec<_>>();
-        if !c.public.is_empty() {
-            hosts.push(c.public[8..].to_ascii_lowercase());
-            origins.push(c.public.to_ascii_lowercase());
+        if !public.is_empty() {
+            let host = public.strip_prefix("https://").context("invalid public origin")?;
+            hosts.push(host.to_ascii_lowercase());
+            origins.push(public.to_ascii_lowercase());
         }
-        for x in c.app.cfg["allowed_hosts"]
+        for x in cfg["allowed_hosts"]
             .as_array()
             .into_iter()
             .flatten()
@@ -811,7 +848,7 @@ impl Policy {
             ensure!(!x.contains(['*', '/', '@']), "explicit host required");
             hosts.push(x.to_ascii_lowercase());
         }
-        for x in c.app.cfg["allowed_origins"]
+        for x in cfg["allowed_origins"]
             .as_array()
             .into_iter()
             .flatten()
@@ -827,18 +864,13 @@ impl Policy {
         })
     }
     fn new(c: &Core, dp: u16) -> Result<Self> {
-        let auth = Self::build_auth(c)?;
+        let auth = Self::auth_for(&c.app.cfg, c.port, &c.public)?;
         Ok(Self {
             auth: RwLock::new(auth),
             admin_key: project::random()?,
             mp: c.port,
             dp,
         })
-    }
-    fn refresh(&self, c: &Core) -> Result<()> {
-        let next = Self::build_auth(c)?;
-        *self.auth.write().unwrap_or_else(|e| e.into_inner()) = next;
-        Ok(())
     }
 }
 type Shared = Arc<Mutex<Core>>;
@@ -893,6 +925,27 @@ fn make_alias(raw: &str, existing: &std::collections::BTreeMap<String, PathBuf>)
         }
     }
     format!("{base}_x")
+}
+fn config_types(body: &V) -> Result<()> {
+    let fields = body.as_object().context("settings must be an object")?;
+    ensure!(!fields.is_empty(), "no settings supplied");
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "mode" | "tunnel_mode" | "public_url" | "vps_host" | "vps_key" => value.is_string(),
+            "allow_screen_capture" | "open_dashboard_on_start" => value.is_boolean(),
+            "vps_remote_port" => value.as_u64().is_some_and(|n| (1024..=65535).contains(&n)),
+            _ => false,
+        };
+        ensure!(valid, "unknown setting or invalid value type/range");
+    }
+    Ok(())
+}
+fn dashboard_undo_id(body: &V) -> Result<u64> {
+    let id = body.get("change_id").and_then(V::as_u64).filter(|id| *id > 0)
+        .context("явно укажите положительный change_id")?;
+    ensure!(!body.get("force").is_some_and(|v| v.as_bool() != Some(false)),
+            "принудительный откат из панели недоступен");
+    Ok(id)
 }
 fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
     let host = hd(&req, "Host").unwrap_or_default().to_ascii_lowercase();
@@ -985,7 +1038,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 "tunnel_mode": s(&c.app.cfg, "tunnel_mode", "none"),
                 "public_url": s(&c.app.cfg, "public_url", ""),
                 "vps_host": s(&c.app.cfg, "vps_host", ""),
-                "vps_remote_port": c.app.cfg.get("vps_remote_port").and_then(V::as_u64).unwrap_or(18877),
+                "vps_remote_port": c.app.cfg.get("vps_remote_port").and_then(V::as_u64).unwrap_or(18767),
                 "vps_key": s(&c.app.cfg, "vps_key", ""),
                 "allow_screen_capture": c.app.cfg["allow_screen_capture"] == true,
                 "open_dashboard_on_start": c.app.cfg["open_dashboard_on_start"] == true,
@@ -1026,7 +1079,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
             };
             let mut cfg = c.app.cfg.clone();
             cfg["token"] = V::String(new_tok.clone());
-            if let Err(e) = c.app.update_cfg(cfg).and_then(|_| policy.refresh(&c)) {
+            if let Err(e) = c.apply_live_config(cfg, policy, false) {
                 return resp(req, 400, json!({"error": format!("{e:#}")}));
             }
             c.log_activity(
@@ -1044,6 +1097,9 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 Ok(v) => v,
                 Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
             };
+            if let Err(e) = config_types(&body) {
+                return resp(req, 400, json!({"error": e.to_string()}));
+            }
             let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
             let mut cfg = c.app.cfg.clone();
             let mut tunnel_changed = false;
@@ -1078,7 +1134,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 }
                 cfg["public_url"] = V::String(u.clone());
                 tunnel_changed = true;
-                changes.push(format!("public_url={u}"));
+                changes.push("public_url updated".into());
             }
             if let Some(v) = body.get("vps_host").and_then(V::as_str) {
                 cfg["vps_host"] = V::String(v.trim().into());
@@ -1095,32 +1151,10 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 cfg["vps_key"] = V::String(v.trim().into());
                 tunnel_changed = true;
             }
-            let prev_public = c.public.clone();
-            let new_public = s(&cfg, "public_url", "").trim_end_matches('/').to_owned();
-            if let Err(e) = c.app.update_cfg(cfg) {
-                return resp(req, 400, json!({"error": format!("{e:#}")}));
-            }
-            c.public = new_public;
-            if let Err(e) = policy.refresh(&c) {
-                c.public = prev_public;
-                return resp(req, 400, json!({"error": format!("{e:#}")}));
-            }
-            if tunnel_changed
-                && let Err(e) = os::tunnel_start(
-                    &c.app.cfg,
-                    c.port,
-                    c.tunnel.clone(),
-                    c.tunnel_epoch.clone(),
-                )
-            {
-                c.log_activity(
-                    "config",
-                    "tunnel_start",
-                    changes.join(", "),
-                    false,
-                    0,
-                    Some(format!("{e:#}")),
-                );
+            let restart = tunnel_changed && ["tunnel_mode", "public_url", "vps_host", "vps_remote_port", "vps_key"]
+                .iter().any(|k| cfg[*k] != c.app.cfg[*k]);
+            if let Err(e) = c.apply_live_config(cfg, policy, restart) {
+                c.log_activity("config", "config_update", "Изменения не сохранены".into(), false, 0, None);
                 return resp(req, 400, json!({"error": format!("{e:#}")}));
             }
             c.log_activity("config", "config_update", changes.join(", "), true, 0, None);
@@ -1139,7 +1173,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                     resp(req, 200, json!({"ok": true}));
                 }
                 Err(e) => {
-                    c.log_activity("config", "tunnel_restart", String::new(), false, 0, Some(format!("{e:#}")));
+                    c.log_activity("config", "tunnel_restart", String::new(), false, 0, None);
                     resp(req, 400, json!({"error": format!("{e:#}")}));
                 }
             }
@@ -1156,8 +1190,8 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
             match action {
                 "add" => {
                     let raw_path = s(&body, "path", "").trim().to_string();
-                    if raw_path.is_empty() {
-                        return resp(req, 400, json!({"error":"укажите путь к папке"}));
+                    if raw_path.is_empty() || !Path::new(&raw_path).is_absolute() {
+                        return resp(req, 400, json!({"error":"укажите абсолютный путь к папке"}));
                     }
                     let req_alias = s(&body, "alias", "").trim();
                     let alias = if req_alias.is_empty() {
@@ -1169,10 +1203,13 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                     } else {
                         req_alias.to_string()
                     };
+                    if c.app.roots.contains_key(&alias) {
+                        return resp(req, 409, json!({"error":"алиас уже занят; существующая папка не изменена"}));
+                    }
                     if let Some(map) = cfg["workspaces"].as_object_mut() {
                         map.insert(alias.clone(), V::String(raw_path.clone()));
                     }
-                    detail = format!("add @{alias} = {raw_path}");
+                    detail = format!("add @{alias}");
                 }
                 "remove" => {
                     let alias = s(&body, "alias", "");
@@ -1216,19 +1253,27 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                         .flatten()
                         .filter_map(|v| v.as_str().map(String::from))
                         .collect();
-                    if let Some(pos) = list.iter().position(|x| x == alias) {
-                        list.remove(pos);
-                        detail = format!("@{alias} -> RW");
-                    } else {
+                    let current = list.iter().any(|x| x == alias);
+                    let desired = match body.get("readonly") {
+                        Some(v) => match v.as_bool() {
+                            Some(b) => b,
+                            None => return resp(req, 400, json!({"error":"readonly must be boolean"})),
+                        },
+                        None => !current,
+                    };
+                    list.retain(|x| x != alias);
+                    if desired {
                         list.push(alias.to_string());
                         detail = format!("@{alias} -> RO");
+                    } else {
+                        detail = format!("@{alias} -> RW");
                     }
                     cfg["readonly_workspaces"] = json!(list);
                 }
                 _ => return resp(req, 400, json!({"error":"unknown action"})),
             }
             if let Err(e) = c.app.update_cfg(cfg) {
-                return resp(req, 400, json!({"error": format!("{e:#}")}));
+                return resp(req, 400, json!({"error": format!("{e:#}"}));
             }
             c.log_activity("config", "workspaces", detail, true, 0, None);
             resp(req, 200, json!({"ok": true}));
@@ -1260,20 +1305,19 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 Ok(v) => v,
                 Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
             };
-            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
-            let cid = body.get("change_id").and_then(V::as_u64);
-            let force = body.get("force").and_then(V::as_bool).unwrap_or(false);
-            let args = match cid {
-                Some(id) => json!({"change_id": id, "force": force}),
-                None => json!({"force": force}),
+            let cid = match dashboard_undo_id(&body) {
+                Ok(id) => id,
+                Err(e) => return resp(req, 400, json!({"error": e.to_string()})),
             };
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let args = json!({"change_id": cid, "force": false});
             match c.app.files("undo_change", &args) {
                 Ok(v) => {
                     c.log_activity("config", "undo_change", format!("id={cid:?}"), true, 0, None);
                     resp(req, 200, v);
                 }
                 Err(e) => {
-                    c.log_activity("config", "undo_change", format!("id={cid:?}"), false, 0, Some(format!("{e:#}")));
+                    c.log_activity("config", "undo_change", format!("id={cid}"), false, 0, None);
                     resp(req, 409, json!({"error": format!("{e:#}")}));
                 }
             }
@@ -1710,5 +1754,75 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("Open Notion Bridge: {e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod dashboard_regressions {
+    use super::*;
+
+    #[test]
+    fn invalid_live_tunnel_keeps_disk_mode_auth_and_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("bridge-rust.json");
+        let mut core = Core::new(settings(&file)?)?;
+        let policy = Policy::new(&core, 8876)?;
+        let original = fs::read(&file)?;
+        let mut next = core.app.cfg.clone();
+        next["tunnel_mode"] = json!("vps");
+        next["public_url"] = json!("https://fixture.invalid");
+        next["vps_host"] = json!("");
+        next["mode"] = json!("agent");
+        next["token"] = json!(project::random()?);
+        let before = policy.auth.read().unwrap().token.clone();
+        assert!(core.apply_live_config(next, &policy, true).is_err());
+        assert_eq!(fs::read(&file)?, original);
+        assert_eq!(core.app.mode, "safe");
+        assert!(core.public.is_empty());
+        assert_eq!(policy.auth.read().unwrap().token, before);
+        assert_eq!(core.tunnel_epoch.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_untyped_settings_and_never_persist_payloads_in_activity() -> Result<()> {
+        for body in [json!(null), json!({}), json!({"open_dashboard_on_start":"false"}),
+                     json!({"vps_remote_port":0}), json!({"unexpected":true})] {
+            assert!(config_types(&body).is_err());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut c = Core::new(settings(&dir.path().join("bridge-rust.json"))?)?;
+        let marker = "private fixture text";
+        assert!(c.call("edit_file", &json!({"path":"notes","old_text":marker,"new_text":marker})).is_err());
+        assert!(c.call(marker, &json!({marker:marker})).is_err());
+        let log = fs::read_to_string(c.app.state.join("activity.jsonl"))?;
+        assert!(!log.contains(marker));
+        assert!(log.contains("edit_file") && log.contains("unknown_tool"));
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_never_guesses_the_undo_target() {
+        for body in [json!({}), json!({"change_id":0}), json!({"change_id":"1"}),
+                     json!({"change_id":1,"force":true}), json!({"change_id":1,"force":"false"})] {
+            assert!(dashboard_undo_id(&body).is_err());
+        }
+        assert_eq!(dashboard_undo_id(&json!({"change_id":7})).unwrap(), 7);
+        assert_eq!(dashboard_undo_id(&json!({"change_id":7,"force":false})).unwrap(), 7);
+    }
+
+    #[test]
+    fn a_page_label_is_not_extracted_drawing_text() {
+        let label = "\n[page 6]\n";
+        let args = json!({"path":"fixture.PDF","pages":"6"});
+        let mut full = json!({"text":label,"total_chars":label.chars().count()});
+        annotate_pdf_text(&mut full, &args);
+        assert_eq!(full["extraction_status"], "no_extractable_text");
+        let mut truncated = json!({"text":label,"total_chars":200});
+        annotate_pdf_text(&mut truncated, &args);
+        assert!(truncated.get("extraction_status").is_none());
+        let mut text = json!({"text":"\n[page 6]\nA","total_chars":11});
+        annotate_pdf_text(&mut text, &args);
+        assert!(text.get("extraction_status").is_none());
     }
 }
