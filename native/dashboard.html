@@ -515,7 +515,7 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
         </div>
         <div class="field-block">
           <label class="field-label" for="vpsPort">Порт на VPS</label>
-          <input type="number" id="vpsPort" min="1024" max="65535" placeholder="18877">
+          <input type="number" id="vpsPort" min="1024" max="65535" placeholder="18767">
         </div>
         <div class="field-block span2">
           <label class="field-label" for="publicUrl">Публичный HTTPS URL</label>
@@ -523,7 +523,7 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
         </div>
         <div class="field-block span2">
           <label class="field-label" for="vpsHost">VPS Host (SSH)</label>
-          <input type="text" id="vpsHost" class="mono" placeholder="root@185.179.154.40">
+          <input type="text" id="vpsHost" class="mono" placeholder="bridge@vps.example">
         </div>
         <div class="field-block span2">
           <label class="field-label" for="vpsKey">Путь к SSH ключу</label>
@@ -648,11 +648,50 @@ let lastLogId = 0;
 let clearedBeforeId = 0;
 let tunnelDirty = false;
 let toastTimer = null;
-const armedMap = new Map();
+const armedMap = new WeakMap();
+const htmlCache = new WeakMap();
+const pending = new Set();
+let statusRequest = 0;
+let listsRequest = 0;
+let logRequest = null;
+let tokenGeneration = 0;
+let hideTimer;
+const saving = new Set();
+const lastSaved = {mode:'safe', allow_screen_capture:false, open_dashboard_on_start:false};
+
+function paintSetting(key, value) {
+  if (key === 'mode') {
+    document.querySelectorAll('.mode-opt').forEach(el => {
+      const selected = el.dataset.mode === value;
+      el.setAttribute('aria-checked', String(selected));
+      el.querySelector('input').checked = selected;
+    });
+  } else {
+    $(key === 'allow_screen_capture' ? '#chkScreen' : '#chkOpenDash').checked = !!value;
+  }
+}
+
+function renderStable(box, html) {
+  if (htmlCache.get(box) !== html) {
+    htmlCache.set(box, html);
+    box.innerHTML = html;
+  }
+}
+function lock(btn, key) {
+  if (pending.has(key)) return false;
+  pending.add(key);
+  btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
+  return true;
+}
+function unlock(btn, key) {
+  pending.delete(key);
+  btn.disabled = false;
+  btn.removeAttribute('aria-busy');
+}
 
 // Theme persistence
-const savedTheme = localStorage.getItem('onb_theme') || 'dark';
-document.documentElement.dataset.theme = savedTheme;
+try { document.documentElement.dataset.theme = localStorage.getItem('onb_theme') === 'light' ? 'light' : 'dark'; } catch {}
 
 function toast(msg, err = false) {
   const el = $('#toast');
@@ -664,9 +703,10 @@ function toast(msg, err = false) {
 
 // Inline 2-step confirmation for destructive buttons (no browser alert/confirm)
 function armButton(btn, key, armedLabel, defaultLabel) {
-  if (armedMap.has(key)) {
-    clearTimeout(armedMap.get(key));
-    armedMap.delete(key);
+  const armed = armedMap.get(btn);
+  if (armed && armed.key === key) {
+    clearTimeout(armed.timer);
+    armedMap.delete(btn);
     btn.classList.remove('armed');
     btn.textContent = defaultLabel;
     return true;
@@ -674,11 +714,11 @@ function armButton(btn, key, armedLabel, defaultLabel) {
   btn.classList.add('armed');
   btn.textContent = armedLabel;
   const t = setTimeout(() => {
-    armedMap.delete(key);
+    armedMap.delete(btn);
     btn.classList.remove('armed');
     btn.textContent = defaultLabel;
   }, 4000);
-  armedMap.set(key, t);
+  armedMap.set(btn, {key, timer:t});
   return false;
 }
 
@@ -692,7 +732,7 @@ async function api(path, opts = {}) {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
     cache: 'no-store'
   });
-  const data = await r.json().catch(() => ({}));
+  const data = await r.json().catch(() => { throw new Error('Сервер не вернул JSON (HTTP ' + r.status + ')'); });
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
@@ -710,18 +750,36 @@ async function copyText(val, label) {
   }
 }
 
-async function loadToken() {
+function hideToken() {
+  tokenGeneration++;
+  clearTimeout(hideTimer);
+  const inp = $('#tokenInput');
+  inp.value = '';
+  inp.type = 'password';
+  inp.placeholder = 'Скрыт';
+  $('#toggleTokBtn').setAttribute('aria-pressed','false');
+}
+async function obtainToken(copy) {
+  const generation = ++tokenGeneration;
   try {
-    const d = await api('/api/token');
-    $('#tokenInput').value = d.token || '';
-  } catch (e) {
-    toast('Ошибка загрузки токена: ' + e.message, true);
-  }
+    const {token} = await api('/api/token');
+    if (generation !== tokenGeneration || document.hidden) return;
+    if (typeof token !== 'string' || !token) throw new Error('Пустой ответ');
+    if (copy) return await copyText(token, 'Bearer-токен');
+    const inp = $('#tokenInput');
+    inp.type = 'text';
+    inp.value = token;
+    $('#toggleTokBtn').setAttribute('aria-pressed','true');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(hideToken, 20000);
+  } catch (e) { if (generation === tokenGeneration) { hideToken(); toast(e.message, true); } }
 }
 
 async function loadStatus() {
+  const request = ++statusRequest;
   try {
     const d = await api('/api/status');
+    if (request !== statusRequest) return;
     const st = d.status || {};
     $('#verText').textContent = 'Rust v' + (st.version || '');
     $('#cfgPathText').textContent = d.cfg_path || 'bridge-rust.json';
@@ -732,8 +790,8 @@ async function loadStatus() {
     const tun = String(st.tunnel || 'off');
     $('#tunDetail').textContent = tun;
     if (tun.includes('running') || tun.startsWith('external')) {
-      $('#tunPill').className = 'pill ok';
-      $('#tunText').textContent = 'Туннель активен';
+      $('#tunPill').className = 'pill';
+      $('#tunText').textContent = tun.startsWith('external') ? 'Внешний адрес настроен' : 'SSH запущен; HTTPS не проверен';
     } else if (tun === 'off' || tun === 'not started') {
       $('#tunPill').className = 'pill';
       $('#tunText').textContent = 'Туннель выключен';
@@ -752,22 +810,17 @@ async function loadStatus() {
       $('#tunnelMode').value = cfg.tunnel_mode || 'none';
       $('#publicUrl').value = cfg.public_url || '';
       $('#vpsHost').value = cfg.vps_host || '';
-      $('#vpsPort').value = cfg.vps_remote_port || 18877;
+      $('#vpsPort').value = cfg.vps_remote_port ?? 18767;
       $('#vpsKey').value = cfg.vps_key || '';
     }
 
-    const mode = st.mode || 'safe';
-    document.querySelectorAll('.mode-opt').forEach(el => {
-      const active = el.dataset.mode === mode;
-      el.setAttribute('aria-checked', String(active));
-      const inp = el.querySelector('input');
-      if (inp) inp.checked = active;
-    });
-    $('#chkScreen').checked = !!cfg.allow_screen_capture;
-    $('#chkOpenDash').checked = !!cfg.open_dashboard_on_start;
+    for (const [key,value] of Object.entries({mode:st.mode || 'safe', allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
+      if (!saving.has(key)) { lastSaved[key] = value; paintSetting(key,value); }
+    }
 
     renderWorkspaces(d.workspaces || []);
   } catch {
+    if (request !== statusRequest) return;
     $('#srvPill').className = 'pill err';
     $('#srvText').textContent = 'Нет связи';
   }
@@ -776,10 +829,10 @@ async function loadStatus() {
 function renderWorkspaces(list) {
   const box = $('#wsList');
   if (!list.length) {
-    box.innerHTML = '<div class="empty">Нет настроенных папок</div>';
+    renderStable(box, '<div class="empty">Нет настроенных папок</div>');
     return;
   }
-  box.innerHTML = list.map(w => `
+  renderStable(box, list.map(w => `
     <div class="ws-row">
       <div class="ws-info">
         <div class="ws-top">
@@ -791,51 +844,59 @@ function renderWorkspaces(list) {
       </div>
       <div class="ws-acts">
         ${w.default ? '' : `<button class="btn btn-sm" type="button" data-ws-act="default" data-alias="${esc(w.alias)}">Основная</button>`}
-        <button class="btn btn-sm" type="button" data-ws-act="toggle_ro" data-alias="${esc(w.alias)}">${w.readonly ? 'Сделать RW' : 'Только RO'}</button>
+        <button class="btn btn-sm" type="button" data-ws-act="toggle_ro" data-readonly="${!w.readonly}" data-alias="${esc(w.alias)}">${w.readonly ? 'Сделать RW' : 'Только RO'}</button>
         <button class="btn btn-sm btn-destructive" type="button" data-ws-act="remove" data-alias="${esc(w.alias)}">Удалить</button>
       </div>
     </div>
-  `).join('');
+  `).join(''));
 }
 
 async function loadChangesAndProcs() {
+  const request = ++listsRequest;
   try {
     const ch = await api('/api/changes');
+    if (request !== listsRequest) return;
     const items = Array.isArray(ch) ? ch : (ch.changes || []);
     $('#cntChanges').textContent = String(items.length);
     const box = $('#changesList');
     if (!items.length) {
-      box.innerHTML = '<div class="empty">Пока нет сохранённых изменений файлов</div>';
+      renderStable(box, '<div class="empty">Пока нет сохранённых изменений файлов</div>');
     } else {
-      box.innerHTML = items.map(c => {
+      const undone = new Set(items.filter(c => c.status === 'committed' && /^undo:\d+$/.test(c.tool)).map(c => c.tool.slice(5)));
+      renderStable(box, items.map(c => {
         const id = c.id ?? c.change_id;
-        const files = (c.files || c.paths || []).join(', ');
+        const files = (Array.isArray(c.entries) ? c.entries.map(e => e.path) : Array.isArray(c.paths) ? c.paths : []).join(', ');
+        const reversed = undone.has(String(id)) || c.undone === true;
+        const undoRow = /^undo:\d+$/.test(c.tool || '');
+        const mayUndo = Number.isSafeInteger(id) && id > 0 && c.status === 'committed' && !undoRow && !reversed;
+        const caption = reversed ? 'Отменено' : undoRow ? 'Запись об откате' : ({prepared:'Не завершено',rolled_back:'Изменения возвращены',recovery_required:'Нужна проверка'})[c.status] || '';
         return `
           <div class="tab-row">
             <div class="ws-info">
               <div class="ws-top">
                 <code class="ws-alias">#${esc(id)}</code>
                 <span>${esc(c.tool || '')}</span>
-                ${c.undone ? '<span class="badge warn">Откачено</span>' : ''}
+                ${caption ? `<span class="badge warn">${esc(caption)}</span>` : ''}
               </div>
               <div class="ws-path mono">${esc(files || c.summary || '')}</div>
             </div>
-            ${c.undone ? '' : `<button class="btn btn-sm btn-destructive" type="button" data-undo="${esc(id)}">Откатить</button>`}
+            ${mayUndo ? `<button class="btn btn-sm btn-destructive" type="button" data-undo="${esc(id)}">Откатить</button>` : ''}
           </div>
         `;
-      }).join('');
+      }).join(''));
     }
-  } catch {}
+  } catch { if (request === listsRequest) { $('#cntChanges').textContent = '?'; renderStable($('#changesList'), '<div class="empty">Не удалось загрузить журнал изменений</div>'); } }
 
   try {
     const pr = await api('/api/processes');
+    if (request !== listsRequest) return;
     const items = Array.isArray(pr) ? pr : (pr.processes || []);
     $('#cntProcs').textContent = String(items.length);
     const box = $('#procsList');
     if (!items.length) {
-      box.innerHTML = '<div class="empty">Нет запущенных фоновых процессов</div>';
+      renderStable(box, '<div class="empty">Нет запущенных фоновых процессов</div>');
     } else {
-      box.innerHTML = items.map(p => {
+      renderStable(box, items.map(p => {
         const pid = p.process_id || p.id;
         return `
           <div class="tab-row">
@@ -844,14 +905,14 @@ async function loadChangesAndProcs() {
                 <code class="ws-alias">${esc(pid)}</code>
                 <span class="badge ${p.running ? 'ok' : ''}">${p.running ? 'Работает' : ('Код ' + (p.exit_code ?? ''))}</span>
               </div>
-              <div class="ws-path mono">${esc(p.recipe || p.command || '')}</div>
+              <div class="ws-path mono">${esc(p.name || p.recipe || p.command || '')}</div>
             </div>
             ${p.running ? `<button class="btn btn-sm btn-destructive" type="button" data-stop="${esc(pid)}">Остановить</button>` : ''}
           </div>
         `;
-      }).join('');
+      }).join(''));
     }
-  } catch {}
+  } catch { if (request === listsRequest) { $('#cntProcs').textContent = '?'; renderStable($('#procsList'), '<div class="empty">Не удалось загрузить список процессов</div>'); } }
 }
 
 function renderLogs() {
@@ -872,33 +933,38 @@ function renderLogs() {
   box.innerHTML = visible.slice().reverse().map(e => {
     const isCfg = e.kind === 'config';
     const badge = isCfg
-      ? '<span class="badge">Настройка</span>'
+        ? `<span class="badge ${e.ok ? '' : 'err'}">${e.ok ? 'Настройка' : 'Ошибка'}</span>`
       : (e.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">Ошибка</span>');
     return `
       <div class="log-row ${e.ok ? '' : 'err'}">
-        <span class="log-ts num">${esc(e.ts)}</span>
+        <span class="log-ts num" title="UTC">${esc(e.ts)}</span>
         <span>${badge}</span>
         <span class="log-name" title="${esc(e.name)}">${esc(e.name)}</span>
         <span class="log-detail">${esc(e.detail)}${e.error ? `<span class="log-err">${esc(e.error)}</span>` : ''}</span>
-        <span class="log-ms num">${e.ms ? e.ms + ' ms' : ''}</span>
+      <span class="log-ms num">${Number.isFinite(e.ms) ? esc(e.ms) + ' ms' : ''}</span>
       </div>
     `;
   }).join('');
 }
 
 async function pollActivity() {
+  if (logRequest) return logRequest;
+  logRequest = (async () => {
   try {
     const d = await api('/api/activity?since=' + lastLogId);
     const items = d.items || [];
     if (items.length) {
       for (const it of items) {
+        if (!Number.isSafeInteger(it.id) || it.id <= lastLogId) continue;
         allLogs.push(it);
         if (it.id > lastLogId) lastLogId = it.id;
       }
       if (allLogs.length > 350) allLogs = allLogs.slice(-350);
       renderLogs();
     }
-  } catch {}
+  } catch { $('#cntLogs').textContent = '?'; }
+  })();
+  try { await logRequest; } finally { logRequest = null; }
 }
 
 async function loadTools() {
@@ -918,7 +984,7 @@ async function loadTools() {
 $('#themeBtn').onclick = () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next;
-  localStorage.setItem('onb_theme', next);
+  try { localStorage.setItem('onb_theme', next); } catch {}
 };
 
 $('#toggleTunnelDrawer').onclick = () => {
@@ -928,23 +994,26 @@ $('#toggleTunnelDrawer').onclick = () => {
 };
 
 $('#copyUrlBtn').onclick = () => copyText($('#mcpUrl').value, 'MCP URL');
-$('#copyTokBtn').onclick = () => copyText($('#tokenInput').value, 'Bearer-токен');
+$('#copyTokBtn').onclick = () => obtainToken(true);
 $('#toggleTokBtn').onclick = () => {
-  const inp = $('#tokenInput');
-  inp.type = inp.type === 'password' ? 'text' : 'password';
+  if ($('#tokenInput').type === 'text') hideToken(); else obtainToken(false);
 };
+window.addEventListener('pagehide', hideToken);
+document.addEventListener('visibilitychange', () => { if (document.hidden) hideToken(); });
 
 $('#revokeTokBtn').onclick = async () => {
   const btn = $('#revokeTokBtn');
+  if (pending.has('revoke')) return;
   if (!armButton(btn, 'revoke', 'Подтвердить сброс?', 'Сбросить токен')) return;
-  btn.setAttribute('aria-busy', 'true');
+  if (!lock(btn, 'revoke')) return;
+  hideToken();
+  $('#copyTokBtn').disabled = $('#toggleTokBtn').disabled = true;
   try {
-    const d = await api('/api/token/revoke', {method: 'POST', body: {}});
-    $('#tokenInput').value = d.token || '';
+    await api('/api/token/revoke', {method: 'POST', body: {}});
     toast('Новый токен создан и активирован');
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { hideToken(); $('#copyTokBtn').disabled = $('#toggleTokBtn').disabled = false; unlock(btn, 'revoke'); }
 };
 
 ['#tunnelMode','#publicUrl','#vpsHost','#vpsPort','#vpsKey'].forEach(sel => {
@@ -954,7 +1023,14 @@ $('#revokeTokBtn').onclick = async () => {
 
 $('#saveTunnelBtn').onclick = async () => {
   const btn = $('#saveTunnelBtn');
-  btn.setAttribute('aria-busy', 'true');
+  const port = Number($('#vpsPort').value);
+  if ($('#tunnelMode').value === 'vps' && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
+    $('#vpsPort').setAttribute('aria-invalid', 'true'); $('#vpsPort').focus(); toast('Порт VPS: целое число от 1024 до 65535', true); return;
+  }
+  $('#vpsPort').removeAttribute('aria-invalid');
+  if (!lock(btn, 'tunnel')) return;
+  const fields = ['#tunnelMode','#publicUrl','#vpsHost','#vpsPort','#vpsKey'].map($);
+  fields.forEach(el => { el.disabled = true; });
   try {
     await api('/api/config', {
       method: 'POST',
@@ -962,7 +1038,7 @@ $('#saveTunnelBtn').onclick = async () => {
         tunnel_mode: $('#tunnelMode').value,
         public_url: $('#publicUrl').value.trim(),
         vps_host: $('#vpsHost').value.trim(),
-        vps_remote_port: Number($('#vpsPort').value) || 18877,
+        ...($('#tunnelMode').value === 'vps' ? {vps_remote_port: port} : {}),
         vps_key: $('#vpsKey').value.trim()
       }
     });
@@ -971,47 +1047,44 @@ $('#saveTunnelBtn').onclick = async () => {
     await loadStatus();
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { fields.forEach(el => { el.disabled = false; }); unlock(btn, 'tunnel'); }
 };
 
 $('#restartTunnelBtn').onclick = async () => {
   const btn = $('#restartTunnelBtn');
-  btn.setAttribute('aria-busy', 'true');
+  if (!lock(btn,'tunnel')) return;
   try {
     await api('/api/tunnel/restart', {method: 'POST', body: {}});
-    toast('Туннель перезапущен');
+    toast('Запрос на перезапуск принят');
     setTimeout(loadStatus, 800);
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { unlock(btn,'tunnel'); }
 };
 
-$('#modeList').addEventListener('change', async ev => {
-  const m = ev.target.value;
-  if (!m) return;
+async function saveSetting(key,value,controls) {
+  if (saving.has(key)) return;
+  saving.add(key);
+  statusRequest++;
+  controls.forEach(el => { el.disabled = true; });
   try {
-    await api('/api/config', {method: 'POST', body: {mode: m}});
-    toast('Режим доступа: ' + m);
+    await api('/api/config', {method:'POST', body:{[key]:value}});
+    lastSaved[key] = value;
+    toast(key === 'mode' ? 'Режим доступа: ' + value : 'Настройка сохранена');
+  } catch (e) {
+    toast(e.message,true);
+  } finally {
+    statusRequest++;
+    paintSetting(key,lastSaved[key]);
+    saving.delete(key);
+    controls.forEach(el => { el.disabled = false; });
     await loadStatus();
     pollActivity();
-  } catch (e) { toast(e.message, true); }
-});
-
-$('#chkScreen').onchange = async () => {
-  try {
-    await api('/api/config', {method: 'POST', body: {allow_screen_capture: $('#chkScreen').checked}});
-    toast('Скриншоты: ' + ($('#chkScreen').checked ? 'включены' : 'выключены'));
-    pollActivity();
-  } catch (e) { toast(e.message, true); }
-};
-
-$('#chkOpenDash').onchange = async () => {
-  try {
-    await api('/api/config', {method: 'POST', body: {open_dashboard_on_start: $('#chkOpenDash').checked}});
-    toast('Автооткрытие панели: ' + ($('#chkOpenDash').checked ? 'включено' : 'выключено'));
-    pollActivity();
-  } catch (e) { toast(e.message, true); }
-};
+  }
+}
+$('#modeList').addEventListener('change', ev => saveSetting('mode',ev.target.value,[...document.querySelectorAll('input[name="mode"]')]));
+$('#chkScreen').onchange = ev => saveSetting('allow_screen_capture',ev.target.checked,[ev.target]);
+$('#chkOpenDash').onchange = ev => saveSetting('open_dashboard_on_start',ev.target.checked,[ev.target]);
 
 $('#wsForm').onsubmit = async ev => {
   ev.preventDefault();
@@ -1029,7 +1102,7 @@ $('#wsForm').onsubmit = async ev => {
     return;
   }
   const btn = $('#addWsBtn');
-  btn.setAttribute('aria-busy', 'true');
+  if (!lock(btn, 'workspace:add')) return;
   try {
     await api('/api/workspaces', {method: 'POST', body: {action: 'add', alias, path}});
     pathInp.value = '';
@@ -1042,7 +1115,7 @@ $('#wsForm').onsubmit = async ev => {
     errEl.textContent = e.message;
     errEl.classList.add('show');
   } finally {
-    btn.removeAttribute('aria-busy');
+    unlock(btn, 'workspace:add');
   }
 };
 
@@ -1051,44 +1124,49 @@ $('#wsList').onclick = async ev => {
   if (!btn) return;
   const action = btn.dataset.wsAct;
   const alias = btn.dataset.alias;
+  const key = 'workspace:' + alias;
+  if (pending.has(key)) return;
   if (action === 'remove' && !armButton(btn, 'ws:' + alias, 'Точно удалить?', 'Удалить')) return;
-  btn.setAttribute('aria-busy', 'true');
+  if (!lock(btn, key)) return;
   try {
-    await api('/api/workspaces', {method: 'POST', body: {action, alias}});
+    await api('/api/workspaces', {method: 'POST', body: {action, alias, ...(action === 'toggle_ro' ? {readonly: btn.dataset.readonly === 'true'} : {})}});
     toast('Рабочие папки обновлены');
     await loadStatus();
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { unlock(btn, key); }
 };
 
 $('#changesList').onclick = async ev => {
   const btn = ev.target.closest('[data-undo]');
   if (!btn) return;
   const id = Number(btn.dataset.undo);
+  const key = 'undo:' + id;
+  if (!Number.isSafeInteger(id) || id <= 0 || pending.has(key)) return;
   if (!armButton(btn, 'undo:' + id, 'Подтвердить откат?', 'Откатить')) return;
-  btn.setAttribute('aria-busy', 'true');
+  if (!lock(btn, key)) return;
   try {
     await api('/api/undo', {method: 'POST', body: {change_id: id}});
-    toast('Изменение #' + id + ' откачено');
+    toast('Изменение #' + id + ' отменено');
     await loadChangesAndProcs();
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { unlock(btn, key); }
 };
 
 $('#procsList').onclick = async ev => {
   const btn = ev.target.closest('[data-stop]');
   if (!btn) return;
   const pid = btn.dataset.stop;
-  btn.setAttribute('aria-busy', 'true');
+  const key = 'stop:' + pid;
+  if (pending.has(key) || !armButton(btn, key, 'Точно остановить?', 'Остановить') || !lock(btn, key)) return;
   try {
     await api('/api/processes/stop', {method: 'POST', body: {process_id: pid}});
     toast('Процесс ' + pid + ' остановлен');
     await loadChangesAndProcs();
     pollActivity();
   } catch (e) { toast(e.message, true); }
-  finally { btn.removeAttribute('aria-busy'); }
+  finally { unlock(btn, key); }
 };
 
 document.querySelectorAll('.tab').forEach(tab => {
@@ -1104,7 +1182,7 @@ $('#logFilter').oninput = renderLogs;
 $('#logErrOnly').onchange = renderLogs;
 $('#clearLogsBtn').onclick = () => { clearedBeforeId = lastLogId; renderLogs(); };
 
-loadToken();
+hideToken();
 loadStatus();
 loadChangesAndProcs();
 loadTools();
