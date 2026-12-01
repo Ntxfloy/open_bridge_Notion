@@ -100,7 +100,6 @@ fn drain(
         Ok((out, truncated))
     })
 }
-fn capture_placeholder() {}
 pub fn capture(mut cmd: Command, secs: u64, cap: usize) -> Result<(i32, String, String, bool)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -838,7 +837,6 @@ pub fn screenshot(monitor: usize, max_width: usize) -> Result<Vec<u8>> {
                 bm,
                 0,
                 h as u32,
-                clines_placeholder(&h),
                 Some(pixels.as_mut_ptr() as _),
                 &mut info,
                 DIB_RGB_COLORS,
