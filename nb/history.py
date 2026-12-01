@@ -9,6 +9,7 @@
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 import zlib
@@ -54,16 +55,22 @@ class History:
         with open(self.journal, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             f.flush()
+            os.fsync(f.fileno())
 
     def put_blob(self, data: bytes) -> str:
         h = textio.sha256(data)
         p = self.blobs / h[:2] / (h + ".z")
         if not p.exists():
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            with open(tmp, "wb") as f:
-                f.write(zlib.compress(data, 6))
-            os.replace(tmp, p)
+            fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(zlib.compress(data, 6))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, p)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
         return h
 
     def get_blob(self, h: str) -> bytes:
@@ -77,6 +84,12 @@ class History:
 
     def enabled(self):
         return (runtime.config.get("backups") or {}).get("enabled", True)
+
+    def require_backup(self, size, display):
+        if not self.enabled():
+            raise HistoryError(f"Refused: backups are disabled; cannot guarantee undo for {display}.")
+        if size > self._max_file():
+            raise HistoryError(f"Refused: {display} exceeds the per-file backup limit; cannot guarantee undo.")
 
     # ------------------------------------------------------------ recording
     def begin(self, tool: str, summary: str):
@@ -93,8 +106,8 @@ class History:
                    "client": runtime.client_ip.get("")}
             if batch.undo_of:
                 rec["undo_of"] = batch.undo_of
-            self._batches[bid] = rec
             self._append(rec)
+            self._batches[bid] = rec
             if batch.undo_of and batch.undo_of in self._batches:
                 self._batches[batch.undo_of]["undone_by"] = bid
                 self._append({"type": "undone", "id": batch.undo_of, "by": bid})
@@ -149,6 +162,9 @@ class History:
             plan, conflicts = [], []
             for e in reversed(b["entries"]):
                 p = Path(e["abs"])
+                paths.guard_reference_write(p)
+                if e.get("dst_abs"):
+                    paths.guard_reference_write(Path(e["dst_abs"]))
                 if not any(paths.is_within(p, r) for r in paths.workspaces().values()):
                     conflicts.append(f"{e['display']}: no longer inside a configured workspace")
                     continue
@@ -169,6 +185,11 @@ class History:
                     plan.append(e)
                 elif kind == "mkdir":
                     plan.append(e)
+                elif kind == "rmdir":
+                    if p.exists():
+                        conflicts.append(f"{e['display']}: deleted directory path is in use")
+                    else:
+                        plan.append(e)
             if conflicts and not force:
                 raise HistoryError("Undo of #%d refused:\n- %s\nRe-run with force=true to overwrite anyway (the current state is backed up first)." % (b["id"], "\n- ".join(conflicts)))
 
@@ -204,9 +225,14 @@ class History:
                 elif kind == "mkdir":
                     try:
                         textio.remove_dir(p)
+                        ub.record_rmdir(p, e["display"])
                         done.append(f"removed empty folder {e['display']}")
                     except OSError:
                         done.append(f"kept folder {e['display']} (not empty)")
+                elif kind == "rmdir":
+                    p.mkdir(parents=True, exist_ok=False)
+                    ub.record_mkdir(p, e["display"])
+                    done.append(f"restored folder {e['display']}")
             nb_id = ub.commit()
             return b, nb_id, done, conflicts
 
@@ -218,7 +244,7 @@ class Batch:
         self.undo_of = None
         self.committed_id = None
 
-    def record(self, abs_path: Path, display: str, before, after):
+    def record(self, abs_path: Path, display: str, before, after, *, require_backup=False):
         """before/after: bytes or None (None = file absent)."""
         h = self.h
         if before is None and after is None:
@@ -226,6 +252,8 @@ class Batch:
         kind = "create" if before is None else ("delete" if after is None else "modify")
         e = {"kind": kind, "abs": str(abs_path), "display": display}
         lim, on = h._max_file(), h.enabled()
+        if require_backup and before is not None and (not on or len(before) > lim):
+            raise HistoryError(f"Refused: a recoverable backup cannot be stored for {display}.")
         if before is None:
             e["before"] = None
         elif not on:
@@ -251,6 +279,9 @@ class Batch:
 
     def record_mkdir(self, abs_path, display):
         self.entries.append({"kind": "mkdir", "abs": str(abs_path), "display": display})
+
+    def record_rmdir(self, abs_path, display):
+        self.entries.append({"kind": "rmdir", "abs": str(abs_path), "display": display})
 
     def commit(self):
         self.committed_id = self.h._commit(self)

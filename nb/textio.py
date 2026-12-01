@@ -3,6 +3,7 @@
 Guarantee: read -> edit -> write keeps every untouched byte identical
 (same encoding, same BOM, same line-ending style). Internally text uses "\n".
 """
+import difflib
 import hashlib
 import os
 import stat
@@ -41,6 +42,7 @@ class TextDoc:
     mixed: bool        # file had mixed line endings
     trailing_nl: bool
     raw: bytes
+    endings: bytes = b""  # mixed files only: one flag per original newline (1 = CRLF)
 
     @property
     def version(self) -> str:
@@ -145,7 +147,9 @@ def doc_from_bytes(data: bytes, path: Path = None) -> TextDoc:
     if nl is None:
         nl = "\r\n" if (path is not None and path.suffix.lower() in CRLF_EXTS) else "\n"
     norm = text.replace("\r\n", "\n")
-    return TextDoc(norm, enc, bom, nl, mixed, norm.endswith("\n"), data)
+    endings = bytes(m.start() > 0 and text[m.start() - 1] == "\r"
+                    for m in re.finditer("\n", text)) if mixed else b""
+    return TextDoc(norm, enc, bom, nl, mixed, norm.endswith("\n"), data, endings)
 
 
 def new_doc(path: Path, encoding: str = "") -> TextDoc:
@@ -155,6 +159,30 @@ def new_doc(path: Path, encoding: str = "") -> TextDoc:
         enc, bom = "utf-8", b"\xef\xbb\xbf"
     nl = "\r\n" if path.suffix.lower() in CRLF_EXTS else "\n"
     return TextDoc("", enc, bom, nl, False, False, b"")
+
+
+def _mixed_newlines(doc: TextDoc, text: str) -> str:
+    old, new = doc.text.split("\n"), text.split("\n")
+    flags = bytearray([doc.newline == "\r\n"]) * (len(new) - 1)
+    # Match the common prefix/suffix first, including files with many duplicate lines.
+    p = s = 0
+    while p < min(len(old), len(new)) and old[p] == new[p]:
+        p += 1
+    while s < min(len(old), len(new)) - p and old[-1 - s] == new[-1 - s]:
+        s += 1
+
+    def transfer(a, b, count):
+        count = min(count, len(doc.endings) - a, len(flags) - b)
+        if count > 0:
+            flags[b:b + count] = doc.endings[a:a + count]
+
+    transfer(0, 0, p)
+    transfer(len(old) - s, len(new) - s, s)
+    middle = difflib.SequenceMatcher(None, old[p:len(old) - s], new[p:len(new) - s])
+    for tag, a, b, c, d in middle.get_opcodes():
+        if tag in ("equal", "replace"):
+            transfer(p + a, p + c, min(b - a, d - c))
+    return "".join(line + ("\r\n" if flag else "\n") for line, flag in zip(new, flags)) + new[-1]
 
 
 def encode(doc: TextDoc, text: str, encoding: str = "") -> bytes:
@@ -171,7 +199,11 @@ def encode(doc: TextDoc, text: str, encoding: str = "") -> bytes:
                 raise ValueError(f"Unknown encoding {encoding!r}")
             enc, bom = e, b""
     body = text.replace("\r\n", "\n")
-    if doc.newline == "\r\n":
+    if not encoding and body == doc.text and (doc.raw or not doc.bom):
+        return doc.raw
+    if doc.mixed:
+        body = _mixed_newlines(doc, body)
+    elif doc.newline == "\r\n":
         body = body.replace("\n", "\r\n")
     errors = "surrogateescape" if enc == "utf-8" else ("surrogatepass" if enc.startswith("utf-16") else "strict")
     try:
@@ -221,15 +253,8 @@ def atomic_write(path: Path, data: bytes) -> None:
             except PermissionError as e:  # file opened by another program (antivirus, editor indexer)
                 last = e
                 time.sleep(0.05 * (2 ** attempt))
-        # Last resort: in-place overwrite (a backup was already taken by the caller).
-        try:
-            with open(path, "r+b") as f:
-                f.write(data)
-                f.truncate()
-            os.unlink(tmp)
-            return
-        except OSError:
-            raise PermissionError(f"Cannot replace {path.name}: it is locked by another program ({last}).")
+        # Never truncate the original after replace failed. Its bytes must survive the error.
+        raise PermissionError(f"Cannot replace {path.name}: it is locked by another program ({last}).")
     except BaseException:
         try:
             if os.path.exists(tmp):
