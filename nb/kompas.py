@@ -298,7 +298,7 @@ def _execute(path, a, expected="", dest="", store=None):
         digest = _sha(raw)
         if expected and expected != digest:
             raise ValueError("Input SHA-256 changed. Inspect or preview the current revision.")
-        with tempfile.TemporaryDirectory(prefix="bridge-cad-") as td:
+        with tempfile.TemporaryDirectory(prefix="bridge-cad-", ignore_cleanup_errors=True) as td:
             folder = Path(td)
             work = folder / ("input" + src.path.suffix.lower())
             work.write_bytes(raw)
@@ -308,7 +308,10 @@ def _execute(path, a, expected="", dest="", store=None):
             code = RECIPE.replace("    a = None  # ADAPTER_PARAMETERS", "    a = " + repr(a), 1)
             response = _guard().run(code, setup=["kompas_running"], timeout_s=180 if a["op"] == "export" else 90)
             if response is None or getattr(response, "exception_type", None) or not report.is_file():
-                raise RuntimeError("KOMPAS operation failed or timed out; no verified report, no file published.")
+                et = getattr(response, "exception_type", None)
+                em = getattr(response, "exception_message", None) or getattr(response, "error", None)
+                detail = f" ({et}: {em})" if et or em else ""
+                raise RuntimeError(f"KOMPAS operation failed or timed out; no verified report, no file published.{detail}")
             receipt = json.loads(_bytes(report, MAX_REPORT).decode("utf-8"))
             if not isinstance(receipt, dict) or receipt.get("nonce") != a["nonce"] or receipt.get("op") != a["op"]:
                 raise ValueError("Unexpected KOMPAS verification report.")
