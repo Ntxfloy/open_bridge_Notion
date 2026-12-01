@@ -351,6 +351,7 @@ class Hunk:
     hint: int = 0           # 1-based line hint (unified header old_start)
     anchor: str = ""        # Codex "@@ context" line
     no_eol_new: bool = False
+    insert_after: Optional[int] = None  # unified -N,0 inserts after N old lines, including zero
 
 
 @dataclass
@@ -423,6 +424,8 @@ def _parse_unified(text: str) -> List[FilePatch]:
         if ln.startswith("@@") and cur is not None:
             m = _HUNK_RE.match(ln)
             h = Hunk([], [], hint=int(m.group(1)) if m else 0)
+            if m and m.group(2) == "0":
+                h.insert_after = int(m.group(1))
             i += 1
             while i < len(lines):
                 b = lines[i]
@@ -526,6 +529,23 @@ def apply_hunks(text: str, hunks: List[Hunk], path: str) -> EditResult:
     for idx, h in enumerate(hunks, 1):
         h = _trim_hunk(h)
         cur = res.text
+        if h.insert_after is not None:
+            parts = cur.split("\n")
+            rows = [s + "\n" for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+            at = h.insert_after + shift
+            if h.old or not 0 <= at <= len(rows) or (h.no_eol_new and at != len(rows)):
+                raise EditError(f"{path}: invalid zero-context insertion in hunk {idx}.")
+            if h.new:
+                added = [s + "\n" for s in h.new]
+                if h.no_eol_new:
+                    added[-1] = h.new[-1]
+                if at and not rows[at - 1].endswith("\n"):
+                    rows[at - 1] += "\n"
+                rows[at:at] = added
+                res.text = "".join(rows)
+                res.notes.append(f"hunk {idx}: inserted at line {at + 1}")
+                shift += len(h.new)
+            continue
         lines_now = cur.split("\n")
         near = (h.hint + shift) if h.hint else 0
         if h.anchor:
@@ -534,7 +554,7 @@ def apply_hunks(text: str, hunks: List[Hunk], path: str) -> EditResult:
                 if l.strip() == target or (target and target in l):
                     near = k + 2
                     break
-        if not any(x.strip() for x in h.old):
+        if not h.old:
             if not h.new:
                 continue
             pos = near or (h.hint + shift + 1 if h.hint else 0)
