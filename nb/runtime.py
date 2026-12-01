@@ -24,6 +24,8 @@ def init():
     config.clear()
     config.update(cfg)
     startup_warnings[:] = warnings
+    from nb.bridge_api import install
+    install()  # bind the full catalog before server.build_mcp()
     return config
 
 
