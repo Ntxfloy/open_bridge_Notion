@@ -232,6 +232,15 @@ impl App {
             cfg_path,
         })
     }
+    pub fn cfg_path(&self) -> &Path {
+        &self.cfg_path
+    }
+    pub fn update_cfg(&mut self, cfg: V) -> Result<()> {
+        let next = Self::load(cfg, &self.cfg_path, &self.state)?;
+        atomic(&self.cfg_path, &serde_json::to_vec_pretty(&next.cfg)?, false)?;
+        *self = next;
+        Ok(())
+    }
     pub fn allows_write(&self) -> Result<()> {
         ensure!(self.mode != "safe", "safe mode: operation is read-only");
         Ok(())

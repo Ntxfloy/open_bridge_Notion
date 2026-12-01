@@ -1,0 +1,1117 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Open Notion Bridge, Rust</title>
+<style>
+:root,[data-theme="dark"]{
+  --surface-page:#0b0d10;
+  --surface-base:#111419;
+  --surface-raised:#171b22;
+  --surface-subtle:#1d222b;
+  --surface-hover:#232936;
+  --border-subtle:rgba(255,255,255,0.08);
+  --border-default:rgba(255,255,255,0.14);
+  --border-strong:rgba(255,255,255,0.24);
+  --text-primary:#f1f3f5;
+  --text-secondary:#a1a8b3;
+  --text-muted:#767f8d;
+  --action-primary:#4e5be0;
+  --action-primary-hover:#5663e6;
+  --action-primary-active:#3f4bc9;
+  --action-primary-text:#ffffff;
+  --action-destructive:#d93848;
+  --action-destructive-hover:#e54857;
+  --action-destructive-bg:rgba(217,56,72,0.14);
+  --action-destructive-text:#ff8a95;
+  --status-ok:#2ea043;
+  --status-ok-bg:rgba(46,160,67,0.14);
+  --status-ok-text:#56d364;
+  --status-warn:#d29922;
+  --status-warn-bg:rgba(210,153,34,0.15);
+  --status-warn-text:#e3b341;
+  --status-err:#f85149;
+  --status-err-bg:rgba(248,81,73,0.15);
+  --status-err-text:#ff8a95;
+  --focus-ring:#7c87f5;
+  --shadow-sm:0 1px 2px rgba(0,0,0,0.32);
+  --shadow-md:0 8px 24px rgba(0,0,0,0.36);
+  --radius-sm:6px;
+  --radius-md:10px;
+  --radius-lg:14px;
+  --radius-pill:999px;
+  --dur-fast:140ms;
+  --ease-out:cubic-bezier(0.16,1,0.3,1);
+}
+[data-theme="light"]{
+  --surface-page:#f6f7f9;
+  --surface-base:#ffffff;
+  --surface-raised:#ffffff;
+  --surface-subtle:#f0f2f5;
+  --surface-hover:#e6e9ef;
+  --border-subtle:rgba(15,23,42,0.08);
+  --border-default:rgba(15,23,42,0.14);
+  --border-strong:rgba(15,23,42,0.24);
+  --text-primary:#111318;
+  --text-secondary:#4b5563;
+  --text-muted:#647082;
+  --action-primary:#434fd6;
+  --action-primary-hover:#3742be;
+  --action-primary-active:#2d37a8;
+  --action-primary-text:#ffffff;
+  --action-destructive:#c52838;
+  --action-destructive-hover:#ab202f;
+  --action-destructive-bg:rgba(197,40,56,0.10);
+  --action-destructive-text:#a81d2b;
+  --status-ok:#1a7f37;
+  --status-ok-bg:rgba(26,127,55,0.11);
+  --status-ok-text:#116329;
+  --status-warn:#9a6700;
+  --status-warn-bg:rgba(154,103,0,0.12);
+  --status-warn-text:#7d4e00;
+  --status-err:#cf222e;
+  --status-err-bg:rgba(207,34,46,0.10);
+  --status-err-text:#a40e26;
+  --focus-ring:#434fd6;
+  --shadow-sm:0 1px 2px rgba(15,23,42,0.06);
+  --shadow-md:0 8px 24px rgba(15,23,42,0.08);
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{overflow-x:clip}
+body{
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Inter,sans-serif;
+  font-size:14px;
+  line-height:1.5;
+  color:var(--text-primary);
+  background:var(--surface-page);
+  -webkit-font-smoothing:antialiased;
+}
+code,.mono{
+  font-family:ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,monospace;
+  font-variant-numeric:tabular-nums;
+}
+.num{font-variant-numeric:tabular-nums}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+
+/* Top bar */
+.topbar{
+  position:sticky;top:0;z-index:20;
+  background:var(--surface-base);
+  border-bottom:1px solid var(--border-subtle);
+}
+.topbar-inner{
+  max-width:1240px;margin:0 auto;padding:12px 24px;
+  display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-mark{
+  width:28px;height:28px;border-radius:var(--radius-sm);
+  background:var(--action-primary);color:var(--action-primary-text);
+  display:grid;place-items:center;flex-shrink:0;
+}
+.brand-name{font-size:14px;font-weight:700;letter-spacing:-0.01em;white-space:nowrap}
+.ver-chip{
+  font-size:11px;font-weight:600;padding:2px 7px;border-radius:var(--radius-pill);
+  background:var(--surface-subtle);color:var(--text-secondary);border:1px solid var(--border-subtle);
+}
+.topbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Status pills */
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:var(--radius-pill);
+  font-size:12px;font-weight:600;border:1px solid var(--border-subtle);
+  background:var(--surface-subtle);color:var(--text-secondary);
+}
+.pill.ok{background:var(--status-ok-bg);color:var(--status-ok-text);border-color:transparent}
+.pill.warn{background:var(--status-warn-bg);color:var(--status-warn-text);border-color:transparent}
+.pill.err{background:var(--status-err-bg);color:var(--status-err-text);border-color:transparent}
+.pill svg{width:13px;height:13px;flex-shrink:0}
+
+/* Shell */
+.shell{max-width:1240px;margin:0 auto;padding:32px 24px 64px;display:flex;flex-direction:column;gap:28px}
+
+/* Hero Endpoint Band (One thing leads) */
+.hero{
+  background:var(--surface-base);border:1px solid var(--border-subtle);
+  border-radius:var(--radius-lg);padding:28px;box-shadow:var(--shadow-sm);
+}
+.hero-head{
+  display:flex;align-items:flex-end;justify-content:space-between;gap:20px;flex-wrap:wrap;
+  margin-bottom:24px;
+}
+.eyebrow{
+  font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;
+  color:var(--text-muted);margin-bottom:6px;
+}
+.hero-title{
+  font-size:36px;line-height:1.1;font-weight:700;letter-spacing:-0.03em;
+  color:var(--text-primary);max-width:22ch;
+}
+.hero-sub{font-size:14px;color:var(--text-secondary);max-width:60ch;margin-top:8px}
+.hero-fields{
+  display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;
+}
+.field-block{display:flex;flex-direction:column;gap:6px;min-width:0}
+.field-label{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:12px;font-weight:600;color:var(--text-secondary);
+}
+.input-group{display:flex;gap:8px;align-items:stretch;min-width:0}
+.input-group input{flex:1;min-width:0}
+.hero-meta{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  margin-top:16px;padding-top:16px;border-top:1px solid var(--border-subtle);
+  font-size:12px;color:var(--text-secondary);
+}
+.meta-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.meta-links code{
+  color:var(--text-primary);background:var(--surface-subtle);
+  padding:2px 6px;border-radius:4px;font-size:12px;
+}
+
+/* Collapsible Tunnel Drawer */
+.drawer{
+  margin-top:16px;padding-top:18px;border-top:1px solid var(--border-subtle);
+  display:none;
+}
+.drawer.open{display:block}
+.drawer-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.drawer-grid .span2{grid-column:span 2}
+.drawer-actions{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin-top:14px;
+}
+
+/* Asymmetric 7/5 Split */
+.split{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:24px;align-items:start}
+.panel{
+  background:var(--surface-base);border:1px solid var(--border-subtle);
+  border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow-sm);
+}
+.panel-head{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  margin-bottom:16px;
+}
+.panel-title{font-size:16px;font-weight:700;letter-spacing:-0.01em;display:flex;align-items:center;gap:8px}
+.panel-title svg{width:17px;height:17px;color:var(--text-secondary)}
+.panel-desc{font-size:13px;color:var(--text-secondary);margin-top:3px;max-width:62ch}
+
+/* Inputs */
+input[type=text],input[type=password],input[type=number],select{
+  width:100%;min-height:36px;padding:7px 11px;font-size:13px;
+  color:var(--text-primary);background:var(--surface-raised);
+  border:1px solid var(--border-default);border-radius:var(--radius-sm);
+  transition:border-color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out);
+}
+input:hover,select:hover{border-color:var(--border-strong)}
+input:focus-visible,select:focus-visible{
+  outline:none;border-color:var(--focus-ring);box-shadow:0 0 0 3px rgba(91,103,232,0.22);
+}
+input[aria-invalid="true"]{border-color:var(--action-destructive)}
+input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
+
+/* Buttons (8 states: default, hover, focus, active, disabled, loading, destructive, selected) */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  min-height:36px;padding:0 13px;border-radius:var(--radius-sm);
+  font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;
+  background:var(--surface-subtle);color:var(--text-primary);
+  border:1px solid var(--border-default);
+  transition:background var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),transform 80ms;
+}
+.btn svg{width:15px;height:15px;flex-shrink:0}
+.btn:hover:not(:disabled){background:var(--surface-hover);border-color:var(--border-strong)}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.btn:disabled{opacity:0.45;cursor:not-allowed}
+.btn[aria-busy="true"]{cursor:wait;opacity:0.75}
+
+.btn-primary{
+  background:var(--action-primary);color:var(--action-primary-text);border-color:transparent;
+}
+.btn-primary:hover:not(:disabled){background:var(--action-primary-hover);border-color:transparent}
+.btn-primary:active:not(:disabled){background:var(--action-primary-active)}
+
+.btn-destructive{
+  background:var(--action-destructive-bg);color:var(--action-destructive-text);
+  border-color:rgba(217,56,72,0.32);
+}
+.btn-destructive:hover:not(:disabled){
+  background:var(--action-destructive);color:#ffffff;border-color:transparent;
+}
+.btn-destructive.armed{
+  background:var(--action-destructive);color:#ffffff;border-color:transparent;
+}
+
+.btn-ghost{background:transparent;border-color:transparent;color:var(--text-secondary)}
+.btn-ghost:hover:not(:disabled){background:var(--surface-subtle);color:var(--text-primary);border-color:transparent}
+.btn-sm{min-height:30px;padding:0 10px;font-size:12px}
+.btn-icon{width:36px;padding:0}
+.btn-icon.btn-sm{width:30px}
+
+/* Workspaces Table List */
+.ws-list{display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:var(--radius-md);overflow:hidden}
+.ws-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 14px;background:var(--surface-base);
+  border-bottom:1px solid var(--border-subtle);
+  transition:background var(--dur-fast) var(--ease-out);
+}
+.ws-row:last-child{border-bottom:0}
+.ws-row:hover{background:var(--surface-subtle)}
+.ws-info{min-width:0;flex:1}
+.ws-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.ws-alias{font-size:13px;font-weight:700;color:var(--text-primary)}
+.ws-path{font-size:12px;color:var(--text-secondary);word-break:break-all;margin-top:2px}
+.ws-acts{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.badge{
+  font-size:11px;font-weight:600;padding:1px 7px;border-radius:var(--radius-pill);
+  background:var(--surface-subtle);color:var(--text-secondary);border:1px solid var(--border-subtle);
+}
+.badge.ok{background:var(--status-ok-bg);color:var(--status-ok-text);border-color:transparent}
+.badge.warn{background:var(--status-warn-bg);color:var(--status-warn-text);border-color:transparent}
+.badge.err{background:var(--status-err-bg);color:var(--status-err-text);border-color:transparent}
+
+.ws-add{display:grid;grid-template-columns:130px minmax(0,1fr) auto;gap:8px;margin-top:12px}
+.field-err{font-size:12px;color:var(--status-err-text);margin-top:6px;display:none}
+.field-err.show{display:block}
+
+/* Mode Selector */
+.mode-group{display:flex;flex-direction:column;gap:8px}
+.mode-opt{
+  display:flex;align-items:flex-start;gap:10px;padding:11px 13px;
+  border-radius:var(--radius-md);border:1px solid var(--border-subtle);
+  background:var(--surface-base);cursor:pointer;
+  transition:border-color var(--dur-fast) var(--ease-out),background var(--dur-fast) var(--ease-out);
+}
+.mode-opt:hover{border-color:var(--border-default);background:var(--surface-subtle)}
+.mode-opt[aria-checked="true"]{
+  border-color:var(--action-primary);background:rgba(91,103,232,0.10);
+}
+.mode-opt input{margin-top:3px;accent-color:var(--action-primary);flex-shrink:0}
+.mode-opt:focus-within{outline:2px solid var(--focus-ring);outline-offset:2px}
+.mode-name{font-size:13px;font-weight:700;display:block}
+.mode-desc{font-size:12px;color:var(--text-secondary);display:block;margin-top:1px}
+
+.toggles{
+  margin-top:14px;padding-top:14px;border-top:1px solid var(--border-subtle);
+  display:flex;flex-direction:column;gap:10px;
+}
+.toggle-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  font-size:13px;color:var(--text-primary);cursor:pointer;
+}
+.toggle-row small{display:block;font-size:12px;color:var(--text-muted)}
+.switch{
+  appearance:none;-webkit-appearance:none;width:36px;height:20px;border-radius:var(--radius-pill);
+  background:var(--surface-hover);border:1px solid var(--border-default);
+  position:relative;cursor:pointer;flex-shrink:0;transition:background var(--dur-fast);
+}
+.switch::after{
+  content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;
+  background:var(--text-primary);transition:transform var(--dur-fast) var(--ease-out);
+}
+.switch:checked{background:var(--action-primary);border-color:transparent}
+.switch:checked::after{transform:translateX(16px);background:#ffffff}
+.switch:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+
+/* Full-width Console (Tabbed Index) */
+.console{
+  background:var(--surface-base);border:1px solid var(--border-subtle);
+  border-radius:var(--radius-lg);box-shadow:var(--shadow-sm);overflow:hidden;
+}
+.console-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 16px;border-bottom:1px solid var(--border-subtle);background:var(--surface-base);
+}
+.tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.tab{
+  display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:var(--radius-sm);
+  font-size:13px;font-weight:600;background:transparent;border:1px solid transparent;
+  color:var(--text-secondary);cursor:pointer;
+  transition:background var(--dur-fast),color var(--dur-fast);
+}
+.tab:hover{background:var(--surface-subtle);color:var(--text-primary)}
+.tab[aria-selected="true"]{
+  background:var(--surface-subtle);color:var(--text-primary);border-color:var(--border-default);
+}
+.tab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.tab-count{
+  font-size:11px;font-weight:700;padding:1px 6px;border-radius:var(--radius-pill);
+  background:var(--surface-hover);color:var(--text-secondary);
+}
+.console-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.console-body{padding:0}
+.tab-panel{display:none}
+.tab-panel.active{display:block}
+
+/* Activity Table */
+.log-table{max-height:400px;overflow-y:auto}
+.log-row{
+  display:grid;grid-template-columns:72px 74px 180px minmax(0,1fr) 64px;gap:12px;align-items:baseline;
+  padding:9px 16px;border-bottom:1px solid var(--border-subtle);font-size:12px;
+}
+.log-row:last-child{border-bottom:0}
+.log-row:hover{background:var(--surface-subtle)}
+.log-row.err{background:var(--status-err-bg)}
+.log-ts{color:var(--text-muted)}
+.log-name{font-weight:700;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.log-detail{color:var(--text-secondary);word-break:break-word}
+.log-err{color:var(--status-err-text);display:block;margin-top:2px;font-weight:600}
+.log-ms{text-align:right;color:var(--text-muted)}
+
+/* Generic List in Tabs */
+.tab-list{max-height:380px;overflow-y:auto}
+.tab-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 16px;border-bottom:1px solid var(--border-subtle);
+}
+.tab-row:last-child{border-bottom:0}
+.tab-row:hover{background:var(--surface-subtle)}
+
+/* Tools Index */
+.tools-grid{
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));
+  gap:1px;background:var(--border-subtle);max-height:400px;overflow-y:auto;
+}
+.tool-cell{background:var(--surface-base);padding:12px 14px}
+.tool-cell:hover{background:var(--surface-subtle)}
+.tool-cell b{display:block;font-size:12px;color:var(--text-primary);margin-bottom:3px}
+.tool-cell span{font-size:12px;color:var(--text-secondary);display:block}
+
+.empty{padding:36px 16px;text-align:center;color:var(--text-muted);font-size:13px}
+
+/* Toast */
+.toast{
+  position:fixed;right:20px;bottom:20px;z-index:50;
+  display:inline-flex;align-items:center;gap:8px;padding:10px 14px;
+  border-radius:var(--radius-md);background:var(--surface-raised);
+  color:var(--text-primary);border:1px solid var(--border-default);
+  box-shadow:var(--shadow-md);font-size:13px;font-weight:600;
+  opacity:0;transform:translateY(8px);pointer-events:none;
+  transition:opacity var(--dur-fast) var(--ease-out),transform var(--dur-fast) var(--ease-out);
+}
+.toast.show{opacity:1;transform:translateY(0)}
+.toast.err{border-color:var(--action-destructive);color:var(--status-err-text)}
+
+@media(max-width:960px){
+  .hero-fields,.split{grid-template-columns:1fr}
+  .drawer-grid{grid-template-columns:1fr 1fr}
+  .drawer-grid .span2{grid-column:span 2}
+}
+@media(max-width:640px){
+  .topbar-inner,.shell{padding-left:14px;padding-right:14px}
+  .hero{padding:18px}
+  .hero-title{font-size:26px}
+  .panel{padding:16px}
+  .ws-add{grid-template-columns:1fr}
+  .drawer-grid{grid-template-columns:1fr}
+  .drawer-grid .span2{grid-column:span 1}
+  .log-row{grid-template-columns:64px 62px minmax(0,1fr);gap:8px}
+  .log-detail,.log-ms{grid-column:1/-1}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition-duration:0.01ms!important;animation-duration:0.01ms!important}
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+      </div>
+      <span class="brand-name">Open Notion Bridge</span>
+      <span class="ver-chip mono" id="verText">Rust</span>
+    </div>
+    <div class="topbar-right">
+      <div class="pill" id="srvPill" role="status">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>
+        <span id="srvText">Проверка...</span>
+      </div>
+      <div class="pill" id="tunPill" role="status">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 0 20 15.3 15.3 0 0 1 0-20z"/></svg>
+        <span id="tunText">Туннель...</span>
+      </div>
+      <button class="btn btn-sm btn-icon" id="themeBtn" type="button" aria-label="Переключить тему" title="Сменить тему">
+        <svg id="themeIco" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="shell">
+  <!-- 1. Hero Endpoint Band (Primary Focal Point) -->
+  <section class="hero" aria-labelledby="heroTitle">
+    <div class="hero-head">
+      <div>
+        <div class="eyebrow">Локальная панель управления MCP</div>
+        <h1 class="hero-title" id="heroTitle">Подключение к мосту</h1>
+        <p class="hero-sub">Скопируйте публичный URL и Bearer-токен для ClickUp или Notion. Все изменения сохраняются в <code id="cfgPathText">bridge-rust.json</code> и применяются без перезапуска.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" id="toggleTunnelDrawer" type="button" aria-expanded="false" aria-controls="tunnelDrawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          Настройки туннеля
+        </button>
+        <button class="btn btn-sm" id="restartTunnelBtn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          Перезапустить туннель
+        </button>
+      </div>
+    </div>
+
+    <div class="hero-fields">
+      <div class="field-block">
+        <div class="field-label">
+          <label for="mcpUrl">MCP URL (Streamable HTTP)</label>
+          <span class="mono" id="tunDetail">...</span>
+        </div>
+        <div class="input-group">
+          <input type="text" id="mcpUrl" class="mono" readonly value="Загрузка...">
+          <button class="btn btn-primary" id="copyUrlBtn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+            Копировать URL
+          </button>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="field-label">
+          <label for="tokenInput">Bearer-токен (Authorization)</label>
+          <button class="btn btn-sm btn-destructive" id="revokeTokBtn" type="button" style="min-height:24px;padding:0 8px;font-size:11px">Сбросить токен</button>
+        </div>
+        <div class="input-group">
+          <input type="password" id="tokenInput" class="mono" readonly value="">
+          <button class="btn btn-icon" id="toggleTokBtn" type="button" aria-label="Показать или скрыть токен" title="Показать или скрыть токен">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button class="btn" id="copyTokBtn" type="button">Копировать</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="hero-meta">
+      <div class="meta-links">
+        <span>Локально: <code id="localUrl">...</code></span>
+        <span>Legacy SSE: <code id="sseUrl">...</code></span>
+      </div>
+      <span class="num" id="toolsCountText">...</span>
+    </div>
+
+    <div class="drawer" id="tunnelDrawer">
+      <div class="drawer-grid">
+        <div class="field-block">
+          <label class="field-label" for="tunnelMode">Режим туннеля</label>
+          <select id="tunnelMode">
+            <option value="vps">vps (постоянный SSH к VPS)</option>
+            <option value="external">external (внешний прокси)</option>
+            <option value="none">none (только локально)</option>
+          </select>
+        </div>
+        <div class="field-block">
+          <label class="field-label" for="vpsPort">Порт на VPS</label>
+          <input type="number" id="vpsPort" min="1024" max="65535" placeholder="18877">
+        </div>
+        <div class="field-block span2">
+          <label class="field-label" for="publicUrl">Публичный HTTPS URL</label>
+          <input type="text" id="publicUrl" class="mono" placeholder="https://example.sslip.io">
+        </div>
+        <div class="field-block span2">
+          <label class="field-label" for="vpsHost">VPS Host (SSH)</label>
+          <input type="text" id="vpsHost" class="mono" placeholder="root@185.179.154.40">
+        </div>
+        <div class="field-block span2">
+          <label class="field-label" for="vpsKey">Путь к SSH ключу</label>
+          <input type="text" id="vpsKey" class="mono" placeholder="C:\Users\user\.ssh\id_ed25519">
+        </div>
+      </div>
+      <div class="drawer-actions">
+        <span class="panel-desc" style="margin:0">Туннель пробрасывает только MCP-порт, панель остаётся локальной.</span>
+        <button class="btn btn-primary" id="saveTunnelBtn" type="button">Сохранить и перезапустить</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Asymmetric 7/5 Split: Workspaces + Access Control -->
+  <section class="split">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+            Рабочие папки
+          </h2>
+          <p class="panel-desc">Агент работает только внутри этих каталогов. Обращение: <code>@алиас/путь</code>. Целый диск запрещён.</p>
+        </div>
+      </div>
+      <div class="ws-list" id="wsList"><div class="empty">Загрузка папок...</div></div>
+      <form class="ws-add" id="wsForm" novalidate>
+        <input type="text" id="wsAlias" placeholder="алиас (необяз.)" aria-label="Алиас папки">
+        <input type="text" id="wsPath" class="mono" placeholder="C:\Projects\my-app" aria-label="Путь к папке" required>
+        <button class="btn btn-primary" id="addWsBtn" type="submit">Добавить</button>
+      </form>
+      <div class="field-err" id="wsErr" role="alert"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            Режим доступа
+          </h2>
+          <p class="panel-desc">Применяется мгновенно для всех новых запросов.</p>
+        </div>
+      </div>
+      <div class="mode-group" id="modeList" role="radiogroup" aria-label="Режим доступа">
+        <label class="mode-opt" data-mode="safe" aria-checked="false">
+          <input type="radio" name="mode" value="safe">
+          <span><span class="mode-name">Безопасный (safe)</span><span class="mode-desc">Только чтение, поиск, анализ символов и git status/diff.</span></span>
+        </label>
+        <label class="mode-opt" data-mode="developer" aria-checked="false">
+          <input type="radio" name="mode" value="developer">
+          <span><span class="mode-name">Разработчик (developer)</span><span class="mode-desc">Правка файлов, атомарные патчи, откат, git commit, рецепты.</span></span>
+        </label>
+        <label class="mode-opt" data-mode="agent" aria-checked="false">
+          <input type="radio" name="mode" value="agent">
+          <span><span class="mode-name">Агент (agent)</span><span class="mode-desc">Все права разработчика плюс снимки экрана при разрешении ниже.</span></span>
+        </label>
+      </div>
+      <div class="toggles">
+        <label class="toggle-row">
+          <span>Скриншоты экрана <small>Разрешить инструмент <code>take_screenshot</code></small></span>
+          <input type="checkbox" class="switch" id="chkScreen">
+        </label>
+        <label class="toggle-row">
+          <span>Открывать панель при старте <small>Запускать браузер при старте EXE</small></span>
+          <input type="checkbox" class="switch" id="chkOpenDash">
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Tabbed Telemetry Console -->
+  <section class="console" aria-label="Консоль мониторинга">
+    <div class="console-bar">
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" aria-selected="true" data-tab="logs">
+          Журнал активности <span class="tab-count num" id="cntLogs">0</span>
+        </button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="changes">
+          Изменения и откат <span class="tab-count num" id="cntChanges">0</span>
+        </button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="procs">
+          Процессы <span class="tab-count num" id="cntProcs">0</span>
+        </button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="tools">
+          Инструменты <span class="tab-count num" id="cntTools">0</span>
+        </button>
+      </div>
+      <div class="console-tools" id="logControls">
+        <input type="text" id="logFilter" placeholder="Поиск по логам..." aria-label="Фильтр журнала" style="width:190px;min-height:30px">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
+          <input type="checkbox" id="logErrOnly"> Только ошибки
+        </label>
+        <button class="btn btn-sm btn-ghost" id="clearLogsBtn" type="button">Очистить</button>
+      </div>
+    </div>
+
+    <div class="console-body">
+      <div class="tab-panel active" id="panel-logs" role="tabpanel">
+        <div class="log-table mono" id="logBox"><div class="empty">Ожидание первых запросов от агента...</div></div>
+      </div>
+      <div class="tab-panel" id="panel-changes" role="tabpanel">
+        <div class="tab-list" id="changesList"><div class="empty">Пока нет сохранённых изменений файлов</div></div>
+      </div>
+      <div class="tab-panel" id="panel-procs" role="tabpanel">
+        <div class="tab-list" id="procsList"><div class="empty">Нет запущенных фоновых процессов</div></div>
+      </div>
+      <div class="tab-panel" id="panel-tools" role="tabpanel">
+        <div class="tools-grid" id="toolsGrid"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script nonce="{{KEY}}">
+const KEY = '{{KEY}}';
+const $ = s => document.querySelector(s);
+let allLogs = [];
+let lastLogId = 0;
+let clearedBeforeId = 0;
+let tunnelDirty = false;
+let toastTimer = null;
+const armedMap = new Map();
+
+// Theme persistence
+const savedTheme = localStorage.getItem('onb_theme') || 'dark';
+document.documentElement.dataset.theme = savedTheme;
+
+function toast(msg, err = false) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+// Inline 2-step confirmation for destructive buttons (no browser alert/confirm)
+function armButton(btn, key, armedLabel, defaultLabel) {
+  if (armedMap.has(key)) {
+    clearTimeout(armedMap.get(key));
+    armedMap.delete(key);
+    btn.classList.remove('armed');
+    btn.textContent = defaultLabel;
+    return true;
+  }
+  btn.classList.add('armed');
+  btn.textContent = armedLabel;
+  const t = setTimeout(() => {
+    armedMap.delete(key);
+    btn.classList.remove('armed');
+    btn.textContent = defaultLabel;
+  }, 4000);
+  armedMap.set(key, t);
+  return false;
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    method: opts.method || 'GET',
+    headers: {
+      'X-Bridge-Key': KEY,
+      ...(opts.body ? {'Content-Type': 'application/json'} : {})
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    cache: 'no-store'
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function copyText(val, label) {
+  try {
+    await navigator.clipboard.writeText(val);
+    toast(label + ' скопирован');
+  } catch {
+    toast('Не удалось скопировать в буфер', true);
+  }
+}
+
+async function loadToken() {
+  try {
+    const d = await api('/api/token');
+    $('#tokenInput').value = d.token || '';
+  } catch (e) {
+    toast('Ошибка загрузки токена: ' + e.message, true);
+  }
+}
+
+async function loadStatus() {
+  try {
+    const d = await api('/api/status');
+    const st = d.status || {};
+    $('#verText').textContent = 'Rust v' + (st.version || '');
+    $('#cfgPathText').textContent = d.cfg_path || 'bridge-rust.json';
+    $('#srvPill').className = 'pill ok';
+    $('#srvText').textContent = 'Сервер онлайн';
+    $('#toolsCountText').textContent = (st.tools ?? 0) + ' активных MCP-инструментов';
+
+    const tun = String(st.tunnel || 'off');
+    $('#tunDetail').textContent = tun;
+    if (tun.includes('running') || tun.startsWith('external')) {
+      $('#tunPill').className = 'pill ok';
+      $('#tunText').textContent = 'Туннель активен';
+    } else if (tun === 'off' || tun === 'not started') {
+      $('#tunPill').className = 'pill';
+      $('#tunText').textContent = 'Туннель выключен';
+    } else {
+      $('#tunPill').className = 'pill warn';
+      $('#tunText').textContent = tun;
+    }
+
+    const ep = d.endpoints || {};
+    $('#mcpUrl').value = ep.mcp || ep.local_mcp || '';
+    $('#sseUrl').textContent = ep.sse || ep.local_sse || 'нет';
+    $('#localUrl').textContent = ep.local_mcp || d.local_mcp || 'нет';
+
+    const cfg = d.config || {};
+    if (!tunnelDirty) {
+      $('#tunnelMode').value = cfg.tunnel_mode || 'none';
+      $('#publicUrl').value = cfg.public_url || '';
+      $('#vpsHost').value = cfg.vps_host || '';
+      $('#vpsPort').value = cfg.vps_remote_port || 18877;
+      $('#vpsKey').value = cfg.vps_key || '';
+    }
+
+    const mode = st.mode || 'safe';
+    document.querySelectorAll('.mode-opt').forEach(el => {
+      const active = el.dataset.mode === mode;
+      el.setAttribute('aria-checked', String(active));
+      const inp = el.querySelector('input');
+      if (inp) inp.checked = active;
+    });
+    $('#chkScreen').checked = !!cfg.allow_screen_capture;
+    $('#chkOpenDash').checked = !!cfg.open_dashboard_on_start;
+
+    renderWorkspaces(d.workspaces || []);
+  } catch {
+    $('#srvPill').className = 'pill err';
+    $('#srvText').textContent = 'Нет связи';
+  }
+}
+
+function renderWorkspaces(list) {
+  const box = $('#wsList');
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">Нет настроенных папок</div>';
+    return;
+  }
+  box.innerHTML = list.map(w => `
+    <div class="ws-row">
+      <div class="ws-info">
+        <div class="ws-top">
+          <code class="ws-alias">@${esc(w.alias)}</code>
+          ${w.default ? '<span class="badge ok">Основная</span>' : ''}
+          ${w.readonly ? '<span class="badge warn">Только чтение</span>' : ''}
+        </div>
+        <div class="ws-path mono">${esc(w.path)}</div>
+      </div>
+      <div class="ws-acts">
+        ${w.default ? '' : `<button class="btn btn-sm" type="button" data-ws-act="default" data-alias="${esc(w.alias)}">Основная</button>`}
+        <button class="btn btn-sm" type="button" data-ws-act="toggle_ro" data-alias="${esc(w.alias)}">${w.readonly ? 'Сделать RW' : 'Только RO'}</button>
+        <button class="btn btn-sm btn-destructive" type="button" data-ws-act="remove" data-alias="${esc(w.alias)}">Удалить</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadChangesAndProcs() {
+  try {
+    const ch = await api('/api/changes');
+    const items = Array.isArray(ch) ? ch : (ch.changes || []);
+    $('#cntChanges').textContent = String(items.length);
+    const box = $('#changesList');
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">Пока нет сохранённых изменений файлов</div>';
+    } else {
+      box.innerHTML = items.map(c => {
+        const id = c.id ?? c.change_id;
+        const files = (c.files || c.paths || []).join(', ');
+        return `
+          <div class="tab-row">
+            <div class="ws-info">
+              <div class="ws-top">
+                <code class="ws-alias">#${esc(id)}</code>
+                <span>${esc(c.tool || '')}</span>
+                ${c.undone ? '<span class="badge warn">Откачено</span>' : ''}
+              </div>
+              <div class="ws-path mono">${esc(files || c.summary || '')}</div>
+            </div>
+            ${c.undone ? '' : `<button class="btn btn-sm btn-destructive" type="button" data-undo="${esc(id)}">Откатить</button>`}
+          </div>
+        `;
+      }).join('');
+    }
+  } catch {}
+
+  try {
+    const pr = await api('/api/processes');
+    const items = Array.isArray(pr) ? pr : (pr.processes || []);
+    $('#cntProcs').textContent = String(items.length);
+    const box = $('#procsList');
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">Нет запущенных фоновых процессов</div>';
+    } else {
+      box.innerHTML = items.map(p => {
+        const pid = p.process_id || p.id;
+        return `
+          <div class="tab-row">
+            <div class="ws-info">
+              <div class="ws-top">
+                <code class="ws-alias">${esc(pid)}</code>
+                <span class="badge ${p.running ? 'ok' : ''}">${p.running ? 'Работает' : ('Код ' + (p.exit_code ?? ''))}</span>
+              </div>
+              <div class="ws-path mono">${esc(p.recipe || p.command || '')}</div>
+            </div>
+            ${p.running ? `<button class="btn btn-sm btn-destructive" type="button" data-stop="${esc(pid)}">Остановить</button>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+  } catch {}
+}
+
+function renderLogs() {
+  const q = $('#logFilter').value.trim().toLowerCase();
+  const errOnly = $('#logErrOnly').checked;
+  const visible = allLogs.filter(e => {
+    if (e.id <= clearedBeforeId) return false;
+    if (errOnly && e.ok) return false;
+    if (q && !(e.name + ' ' + e.detail + ' ' + (e.error || '')).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  $('#cntLogs').textContent = String(visible.length);
+  const box = $('#logBox');
+  if (!visible.length) {
+    box.innerHTML = '<div class="empty">Нет записей по текущему фильтру</div>';
+    return;
+  }
+  box.innerHTML = visible.slice().reverse().map(e => {
+    const isCfg = e.kind === 'config';
+    const badge = isCfg
+      ? '<span class="badge">Настройка</span>'
+      : (e.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">Ошибка</span>');
+    return `
+      <div class="log-row ${e.ok ? '' : 'err'}">
+        <span class="log-ts num">${esc(e.ts)}</span>
+        <span>${badge}</span>
+        <span class="log-name" title="${esc(e.name)}">${esc(e.name)}</span>
+        <span class="log-detail">${esc(e.detail)}${e.error ? `<span class="log-err">${esc(e.error)}</span>` : ''}</span>
+        <span class="log-ms num">${e.ms ? e.ms + ' ms' : ''}</span>
+      </div>
+    `;
+  }).join('');
+}
+
+async function pollActivity() {
+  try {
+    const d = await api('/api/activity?since=' + lastLogId);
+    const items = d.items || [];
+    if (items.length) {
+      for (const it of items) {
+        allLogs.push(it);
+        if (it.id > lastLogId) lastLogId = it.id;
+      }
+      if (allLogs.length > 350) allLogs = allLogs.slice(-350);
+      renderLogs();
+    }
+  } catch {}
+}
+
+async function loadTools() {
+  try {
+    const list = await api('/api/tools');
+    $('#cntTools').textContent = String(list.length);
+    $('#toolsGrid').innerHTML = list.map(t => `
+      <div class="tool-cell">
+        <b class="mono">${esc(t.name)}</b>
+        <span>${esc(t.description)}</span>
+      </div>
+    `).join('');
+  } catch {}
+}
+
+// Events
+$('#themeBtn').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('onb_theme', next);
+};
+
+$('#toggleTunnelDrawer').onclick = () => {
+  const d = $('#tunnelDrawer');
+  const open = d.classList.toggle('open');
+  $('#toggleTunnelDrawer').setAttribute('aria-expanded', String(open));
+};
+
+$('#copyUrlBtn').onclick = () => copyText($('#mcpUrl').value, 'MCP URL');
+$('#copyTokBtn').onclick = () => copyText($('#tokenInput').value, 'Bearer-токен');
+$('#toggleTokBtn').onclick = () => {
+  const inp = $('#tokenInput');
+  inp.type = inp.type === 'password' ? 'text' : 'password';
+};
+
+$('#revokeTokBtn').onclick = async () => {
+  const btn = $('#revokeTokBtn');
+  if (!armButton(btn, 'revoke', 'Подтвердить сброс?', 'Сбросить токен')) return;
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    const d = await api('/api/token/revoke', {method: 'POST', body: {}});
+    $('#tokenInput').value = d.token || '';
+    toast('Новый токен создан и активирован');
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+['#tunnelMode','#publicUrl','#vpsHost','#vpsPort','#vpsKey'].forEach(sel => {
+  $(sel).addEventListener('input', () => { tunnelDirty = true; });
+  $(sel).addEventListener('change', () => { tunnelDirty = true; });
+});
+
+$('#saveTunnelBtn').onclick = async () => {
+  const btn = $('#saveTunnelBtn');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/config', {
+      method: 'POST',
+      body: {
+        tunnel_mode: $('#tunnelMode').value,
+        public_url: $('#publicUrl').value.trim(),
+        vps_host: $('#vpsHost').value.trim(),
+        vps_remote_port: Number($('#vpsPort').value) || 18877,
+        vps_key: $('#vpsKey').value.trim()
+      }
+    });
+    tunnelDirty = false;
+    toast('Настройки туннеля сохранены');
+    await loadStatus();
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+$('#restartTunnelBtn').onclick = async () => {
+  const btn = $('#restartTunnelBtn');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/tunnel/restart', {method: 'POST', body: {}});
+    toast('Туннель перезапущен');
+    setTimeout(loadStatus, 800);
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+$('#modeList').addEventListener('change', async ev => {
+  const m = ev.target.value;
+  if (!m) return;
+  try {
+    await api('/api/config', {method: 'POST', body: {mode: m}});
+    toast('Режим доступа: ' + m);
+    await loadStatus();
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+});
+
+$('#chkScreen').onchange = async () => {
+  try {
+    await api('/api/config', {method: 'POST', body: {allow_screen_capture: $('#chkScreen').checked}});
+    toast('Скриншоты: ' + ($('#chkScreen').checked ? 'включены' : 'выключены'));
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+};
+
+$('#chkOpenDash').onchange = async () => {
+  try {
+    await api('/api/config', {method: 'POST', body: {open_dashboard_on_start: $('#chkOpenDash').checked}});
+    toast('Автооткрытие панели: ' + ($('#chkOpenDash').checked ? 'включено' : 'выключено'));
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+};
+
+$('#wsForm').onsubmit = async ev => {
+  ev.preventDefault();
+  const pathInp = $('#wsPath');
+  const errEl = $('#wsErr');
+  const path = pathInp.value.trim();
+  const alias = $('#wsAlias').value.trim();
+  errEl.classList.remove('show');
+  pathInp.removeAttribute('aria-invalid');
+  if (!path) {
+    pathInp.setAttribute('aria-invalid', 'true');
+    errEl.textContent = 'Укажите полный путь к папке проекта.';
+    errEl.classList.add('show');
+    pathInp.focus();
+    return;
+  }
+  const btn = $('#addWsBtn');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/workspaces', {method: 'POST', body: {action: 'add', alias, path}});
+    pathInp.value = '';
+    $('#wsAlias').value = '';
+    toast('Рабочая папка добавлена');
+    await loadStatus();
+    pollActivity();
+  } catch (e) {
+    pathInp.setAttribute('aria-invalid', 'true');
+    errEl.textContent = e.message;
+    errEl.classList.add('show');
+  } finally {
+    btn.removeAttribute('aria-busy');
+  }
+};
+
+$('#wsList').onclick = async ev => {
+  const btn = ev.target.closest('[data-ws-act]');
+  if (!btn) return;
+  const action = btn.dataset.wsAct;
+  const alias = btn.dataset.alias;
+  if (action === 'remove' && !armButton(btn, 'ws:' + alias, 'Точно удалить?', 'Удалить')) return;
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/workspaces', {method: 'POST', body: {action, alias}});
+    toast('Рабочие папки обновлены');
+    await loadStatus();
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+$('#changesList').onclick = async ev => {
+  const btn = ev.target.closest('[data-undo]');
+  if (!btn) return;
+  const id = Number(btn.dataset.undo);
+  if (!armButton(btn, 'undo:' + id, 'Подтвердить откат?', 'Откатить')) return;
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/undo', {method: 'POST', body: {change_id: id}});
+    toast('Изменение #' + id + ' откачено');
+    await loadChangesAndProcs();
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+$('#procsList').onclick = async ev => {
+  const btn = ev.target.closest('[data-stop]');
+  if (!btn) return;
+  const pid = btn.dataset.stop;
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    await api('/api/processes/stop', {method: 'POST', body: {process_id: pid}});
+    toast('Процесс ' + pid + ' остановлен');
+    await loadChangesAndProcs();
+    pollActivity();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
+
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.onclick = () => {
+    const name = tab.dataset.tab;
+    document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', String(t === tab)));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
+    $('#logControls').style.display = name === 'logs' ? 'flex' : 'none';
+  };
+});
+
+$('#logFilter').oninput = renderLogs;
+$('#logErrOnly').onchange = renderLogs;
+$('#clearLogsBtn').onclick = () => { clearedBeforeId = lastLogId; renderLogs(); };
+
+loadToken();
+loadStatus();
+loadChangesAndProcs();
+loadTools();
+pollActivity();
+setInterval(loadStatus, 3500);
+setInterval(pollActivity, 1800);
+setInterval(loadChangesAndProcs, 5000);
+</script>
+</body>
+</html>

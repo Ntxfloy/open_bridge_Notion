@@ -12,9 +12,13 @@ use std::{
     fs,
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::AtomicU64,
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 const VER: &str = env!("CARGO_PKG_VERSION");
@@ -364,14 +368,70 @@ struct Share {
     bytes: Option<Vec<u8>>,
     leaf: String,
 }
+#[derive(Clone)]
+struct ActivityEvent {
+    id: u64,
+    ts: String,
+    kind: String,
+    name: String,
+    detail: String,
+    ok: bool,
+    ms: u64,
+    error: Option<String>,
+}
+impl ActivityEvent {
+    fn to_json(&self) -> V {
+        json!({
+            "id": self.id,
+            "ts": self.ts,
+            "kind": self.kind,
+            "name": self.name,
+            "detail": self.detail,
+            "ok": self.ok,
+            "ms": self.ms,
+            "error": self.error,
+        })
+    }
+}
+fn now_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let s = secs % 86400;
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+fn arg_summary(a: &V) -> String {
+    let Some(obj) = a.as_object() else {
+        return String::new();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for (k, v) in obj.iter().take(4) {
+        let mut s = match v {
+            V::String(x) => x.replace(['\r', '\n'], " "),
+            _ => v.to_string(),
+        };
+        if s.chars().count() > 60 {
+            s = s.chars().take(57).collect::<String>() + "…";
+        }
+        parts.push(format!("{k}={s}"));
+    }
+    parts.join(", ")
+}
 struct Core {
     app: App,
     tasks: os::Tasks,
     shares: HashMap<String, Share>,
     events: VecDeque<(String, bool)>,
+    activity: VecDeque<ActivityEvent>,
+    next_act_id: u64,
     public: String,
     port: u16,
     tunnel: Arc<Mutex<String>>,
+    tunnel_epoch: Arc<AtomicU64>,
 }
 fn percent(b: &[u8]) -> String {
     b.iter()
@@ -399,10 +459,46 @@ impl Core {
             tasks: os::Tasks::default(),
             shares: HashMap::new(),
             events: VecDeque::new(),
+            activity: VecDeque::new(),
+            next_act_id: 0,
             public,
             port,
             tunnel: Arc::new(Mutex::new("not started".into())),
+            tunnel_epoch: Arc::new(AtomicU64::new(0)),
         })
+    }
+    fn log_activity(
+        &mut self,
+        kind: &str,
+        name: &str,
+        detail: String,
+        ok: bool,
+        ms: u64,
+        error: Option<String>,
+    ) {
+        self.next_act_id += 1;
+        let ev = ActivityEvent {
+            id: self.next_act_id,
+            ts: now_hms(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            detail,
+            ok,
+            ms,
+            error,
+        };
+        let line = ev.to_json().to_string();
+        self.activity.push_back(ev);
+        if self.activity.len() > 400 {
+            self.activity.pop_front();
+        }
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.app.state.join("activity.jsonl"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
     fn enabled(&self, n: &str) -> bool {
         (!n.starts_with("kompas_") || cfg!(feature = "kompas"))
@@ -496,38 +592,45 @@ impl Core {
         Ok((data, mime.into()))
     }
     fn call(&mut self, n: &str, a: &V) -> Result<V> {
-        let sp = TOOLS
-            .iter()
-            .find(|sp| sp.0 == n && self.enabled(n))
-            .context("unknown or disabled tool")?;
-        validate(sp, a)?;
-        if !sp.3 && !(n == "git_branch" && s(a, "action", "list") == "list") {
-            self.app.allows_write()?;
-        }
-        let res = match n {
-            "get_status" => Ok(self.status()),
-            "save_checkpoint" | "record_check" | "resume_work" => self.app.handoff(n, a),
-            "read_document" => self.app.document(a),
-            "get_outline" | "find_references" | "find_symbol" | "replace_symbol" => {
-                self.app.navigation(n, a)
+        let t0 = Instant::now();
+        let detail = arg_summary(a);
+        let res = (|| -> Result<V> {
+            let sp = TOOLS
+                .iter()
+                .find(|sp| sp.0 == n && self.enabled(n))
+                .context("unknown or disabled tool")?;
+            validate(sp, a)?;
+            if !sp.3 && !(n == "git_branch" && s(a, "action", "list") == "list") {
+                self.app.allows_write()?;
             }
-            "get_file_url" | "take_screenshot" => self.share(a, n == "take_screenshot"),
-            "run_command"
-            | "start_process"
-            | "list_processes"
-            | "read_process_output"
-            | "send_process_input"
-            | "stop_process" => self.tasks.tool(&self.app, n, a),
-            "latex_build" => self.app.latex(a),
-            #[cfg(feature = "kompas")]
-            _ if n.starts_with("kompas_") => cad::handle(&self.app, n, a),
-            _ if n.starts_with("git_") => os::git(&self.app, n, a),
-            _ => self.app.files(n, a),
-        };
+            match n {
+                "get_status" => Ok(self.status()),
+                "save_checkpoint" | "record_check" | "resume_work" => self.app.handoff(n, a),
+                "read_document" => self.app.document(a),
+                "get_outline" | "find_references" | "find_symbol" | "replace_symbol" => {
+                    self.app.navigation(n, a)
+                }
+                "get_file_url" | "take_screenshot" => self.share(a, n == "take_screenshot"),
+                "run_command"
+                | "start_process"
+                | "list_processes"
+                | "read_process_output"
+                | "send_process_input"
+                | "stop_process" => self.tasks.tool(&self.app, n, a),
+                "latex_build" => self.app.latex(a),
+                #[cfg(feature = "kompas")]
+                _ if n.starts_with("kompas_") => cad::handle(&self.app, n, a),
+                _ if n.starts_with("git_") => os::git(&self.app, n, a),
+                _ => self.app.files(n, a),
+            }
+        })();
+        let ms = t0.elapsed().as_millis() as u64;
+        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
         self.events.push_back((n.to_string(), res.is_ok()));
         if self.events.len() > 80 {
             self.events.pop_front();
         }
+        self.log_activity("tool", n, detail, res.is_ok(), ms, err_msg);
         res
     }
 }
@@ -664,10 +767,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-struct Policy {
+struct PolicyAuth {
     host: Vec<String>,
     origin: Vec<String>,
     token: String,
+}
+struct Policy {
+    auth: RwLock<PolicyAuth>,
     admin_key: String,
     mp: u16,
     dp: u16,
@@ -679,7 +785,7 @@ fn local_hosts(port: u16) -> Vec<String> {
         .collect()
 }
 impl Policy {
-    fn new(c: &Core, dp: u16) -> Result<Self> {
+    fn build_auth(c: &Core) -> Result<PolicyAuth> {
         let token = req(&c.app.cfg, "token")?.to_owned();
         ensure!(
             token.len() >= 24
@@ -714,14 +820,25 @@ impl Policy {
             ensure!(!x.contains('*'), "explicit origin required");
             origins.push(x.trim_end_matches('/').to_ascii_lowercase());
         }
-        Ok(Self {
+        Ok(PolicyAuth {
             host: hosts,
             origin: origins,
             token,
+        })
+    }
+    fn new(c: &Core, dp: u16) -> Result<Self> {
+        let auth = Self::build_auth(c)?;
+        Ok(Self {
+            auth: RwLock::new(auth),
             admin_key: project::random()?,
             mp: c.port,
             dp,
         })
+    }
+    fn refresh(&self, c: &Core) -> Result<()> {
+        let next = Self::build_auth(c)?;
+        *self.auth.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
     }
 }
 type Shared = Arc<Mutex<Core>>;
@@ -737,12 +854,51 @@ impl Drop for SseRegistration {
         }
     }
 }
-const DASH: &str = r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open Notion Bridge · Rust</title><style>html{font:16px/1.5 system-ui;color:#172529;background:#edf2ee}body{max-width:52rem;margin:6vh auto;padding:1.4rem}header{border-bottom:3px solid #317052;padding-bottom:1rem}h1{letter-spacing:-.05em;margin:.1em 0}small{font:600 .8em ui-monospace,monospace;color:#285f48}pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:1rem;background:white;border:1px solid #baCDC2}button{font:inherit;color:white;background:#215b42;border:0;border-radius:.4rem;padding:.5rem .8rem}</style><header><small>ЛОКАЛЬНАЯ ПАНЕЛЬ / RUST</small><h1>Open Notion Bridge</h1><span>Состояние этого экземпляра, без вывода ключей доступа.</span></header><p><button id="refresh" type="button">Обновить состояние</button></p><pre id="status">Подключение…</pre><small>Последние обращения</small><pre id="events"></pre><script nonce="{{KEY}}">async function update(){try{const r=await fetch('/api/status',{headers:{'X-Bridge-Key':'{{KEY}}'},cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const v=await r.json();document.querySelector('#status').textContent=[v.status.name+' '+v.status.version,'MCP: '+v.local_mcp,'Инструменты: '+v.status.tools,'Режим: '+v.status.mode,'Рабочие папки: '+v.status.workspaces.join(', '),'Туннель: '+v.status.tunnel].join('\n');document.querySelector('#events').textContent=v.events.map(e=>(e[1]?'OK  ':'ERR ')+e[0]).join('\n')||'Пока нет';}catch(e){document.querySelector('#status').textContent=String(e);}}document.querySelector('#refresh').onclick=update;update();</script></html>"#;
-fn dashboard(req: Request, core: &Shared, policy: &Policy) {
+const DASH: &str = include_str!("dashboard.html");
+fn read_json_body(req: &mut Request) -> Result<V> {
+    if req.body_length().is_some_and(|n| n > 256 * 1024) {
+        bail!("request too large");
+    }
+    let mut buf = Vec::new();
+    req.as_reader()
+        .take((256 * 1024 + 1) as u64)
+        .read_to_end(&mut buf)?;
+    ensure!(buf.len() <= 256 * 1024, "request too large");
+    if buf.is_empty() {
+        return Ok(json!({}));
+    }
+    Ok(serde_json::from_slice(&buf)?)
+}
+fn make_alias(raw: &str, existing: &std::collections::BTreeMap<String, PathBuf>) -> String {
+    let base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base = base.trim_matches('_');
+    let base = if base.is_empty() { "project" } else { base };
+    let base: String = base.chars().take(60).collect();
+    if !existing.contains_key(&base) {
+        return base;
+    }
+    for i in 2..999 {
+        let cand = format!("{base}_{i}");
+        if !existing.contains_key(&cand) {
+            return cand;
+        }
+    }
+    format!("{base}_x")
+}
+fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
     let host = hd(&req, "Host").unwrap_or_default().to_ascii_lowercase();
     let proxy = req.headers().iter().any(|h| {
         let n = h.field.as_str().as_str().to_ascii_lowercase();
-        n == "forwarded" || n.starts_with("x-forwarded-")
+        n == "forwarded" || n.starts_with("x-forwarded-") || n == "cf-connecting-ip"
     });
     if proxy
         || !local_hosts(policy.dp).contains(&host)
@@ -750,13 +906,14 @@ fn dashboard(req: Request, core: &Shared, policy: &Policy) {
     {
         return resp(req, 403, json!({"error":"local dashboard only"}));
     }
-    if req.method() != &Method::Get {
-        return resp(req, 405, json!({"error":"GET only"}));
-    }
-    let url = req.url().to_owned();
+    let raw_url = req.url().to_owned();
+    let (url, query) = raw_url.split_once('?').unwrap_or((raw_url.as_str(), ""));
     if url == "/" {
+        if req.method() != &Method::Get {
+            return resp(req, 405, json!({"error":"GET only"}));
+        }
         let csp = format!(
-            "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-{}'; frame-ancestors 'none'",
+            "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-{}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             policy.admin_key
         );
         return response(
@@ -764,8 +921,26 @@ fn dashboard(req: Request, core: &Shared, policy: &Policy) {
             200,
             "text/html; charset=utf-8",
             DASH.replace("{{KEY}}", &policy.admin_key).into_bytes(),
-            vec![hdr("Content-Security-Policy", &csp)],
+            vec![
+                hdr("Content-Security-Policy", &csp),
+                hdr("X-Frame-Options", "DENY"),
+                hdr("Referrer-Policy", "no-referrer"),
+            ],
         );
+    }
+    if let Some(origin) = hd(&req, "Origin") {
+        let local_origins: Vec<String> = local_hosts(policy.dp)
+            .into_iter()
+            .map(|h| format!("http://{h}"))
+            .collect();
+        if !local_origins.contains(&origin.to_ascii_lowercase()) {
+            return resp(req, 403, json!({"error":"cross-origin rejected"}));
+        }
+    }
+    if let Some(sfs) = hd(&req, "Sec-Fetch-Site")
+        && !matches!(sfs.as_str(), "same-origin" | "none")
+    {
+        return resp(req, 403, json!({"error":"cross-site rejected"}));
     }
     if !same(
         hd(&req, "X-Bridge-Key").unwrap_or_default().as_bytes(),
@@ -773,17 +948,368 @@ fn dashboard(req: Request, core: &Shared, policy: &Policy) {
     ) {
         return resp(req, 403, json!({"error":"dashboard key required"}));
     }
-    let c = core.lock().unwrap_or_else(|e| e.into_inner());
-    if url == "/api/status" {
-        resp(
-            req,
-            200,
-            json!({"status":c.status(),"local_mcp":format!("http://127.0.0.1:{}/mcp",policy.mp),"events":c.events.iter().rev().take(20).collect::<Vec<_>>() }),
-        );
-    } else if url == "/api/tools" {
-        resp(req, 200, json!(c.list()));
-    } else {
-        resp(req, 404, json!({"error":"not found"}));
+    let method = req.method().clone();
+    match (method, url) {
+        (Method::Get, "/api/status") => {
+            let c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let base = if c.public.is_empty() {
+                None
+            } else {
+                Some(c.public.clone())
+            };
+            let endpoints = json!({
+                "mcp": base.as_ref().map(|b| format!("{b}/mcp")),
+                "sse": base.as_ref().map(|b| format!("{b}/sse")),
+                "local_mcp": format!("http://127.0.0.1:{}/mcp", policy.mp),
+                "local_sse": format!("http://127.0.0.1:{}/sse", policy.mp),
+            });
+            let workspaces: Vec<V> = c
+                .app
+                .roots
+                .iter()
+                .map(|(alias, p)| {
+                    let clean = p
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_string();
+                    json!({
+                        "alias": alias,
+                        "path": clean,
+                        "default": *alias == c.app.default,
+                        "readonly": c.app.ro.contains(alias),
+                    })
+                })
+                .collect();
+            let config = json!({
+                "mode": c.app.mode,
+                "tunnel_mode": s(&c.app.cfg, "tunnel_mode", "none"),
+                "public_url": s(&c.app.cfg, "public_url", ""),
+                "vps_host": s(&c.app.cfg, "vps_host", ""),
+                "vps_remote_port": c.app.cfg.get("vps_remote_port").and_then(V::as_u64).unwrap_or(18877),
+                "vps_key": s(&c.app.cfg, "vps_key", ""),
+                "allow_screen_capture": c.app.cfg["allow_screen_capture"] == true,
+                "open_dashboard_on_start": c.app.cfg["open_dashboard_on_start"] == true,
+            });
+            let cfg_path = c
+                .app
+                .cfg_path()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            resp(
+                req,
+                200,
+                json!({
+                    "status": c.status(),
+                    "local_mcp": format!("http://127.0.0.1:{}/mcp", policy.mp),
+                    "events": c.events.iter().rev().take(20).collect::<Vec<_>>(),
+                    "endpoints": endpoints,
+                    "config": config,
+                    "workspaces": workspaces,
+                    "cfg_path": cfg_path,
+                }),
+            );
+        }
+        (Method::Get, "/api/token") => {
+            let tok = policy
+                .auth
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .token
+                .clone();
+            resp(req, 200, json!({"token": tok}));
+        }
+        (Method::Post, "/api/token/revoke") => {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(new_tok) = project::random() else {
+                return resp(req, 500, json!({"error":"random source unavailable"}));
+            };
+            let mut cfg = c.app.cfg.clone();
+            cfg["token"] = V::String(new_tok.clone());
+            if let Err(e) = c.app.update_cfg(cfg).and_then(|_| policy.refresh(&c)) {
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
+            }
+            c.log_activity(
+                "config",
+                "token_revoke",
+                "Новый Bearer-токен создан и активирован".into(),
+                true,
+                0,
+                None,
+            );
+            resp(req, 200, json!({"ok": true, "token": new_tok}));
+        }
+        (Method::Post, "/api/config") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
+            };
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = c.app.cfg.clone();
+            let mut tunnel_changed = false;
+            let mut changes = Vec::new();
+            if let Some(m) = body.get("mode").and_then(V::as_str) {
+                if !matches!(m, "safe" | "developer" | "agent") {
+                    return resp(req, 400, json!({"error":"invalid mode"}));
+                }
+                cfg["mode"] = V::String(m.into());
+                changes.push(format!("mode={m}"));
+            }
+            if let Some(v) = body.get("allow_screen_capture").and_then(V::as_bool) {
+                cfg["allow_screen_capture"] = V::Bool(v);
+                changes.push(format!("screen={v}"));
+            }
+            if let Some(v) = body.get("open_dashboard_on_start").and_then(V::as_bool) {
+                cfg["open_dashboard_on_start"] = V::Bool(v);
+                changes.push(format!("open_dash={v}"));
+            }
+            if let Some(v) = body.get("tunnel_mode").and_then(V::as_str) {
+                if !matches!(v, "none" | "external" | "vps") {
+                    return resp(req, 400, json!({"error":"tunnel_mode must be none, external or vps"}));
+                }
+                cfg["tunnel_mode"] = V::String(v.into());
+                tunnel_changed = true;
+                changes.push(format!("tunnel={v}"));
+            }
+            if let Some(v) = body.get("public_url").and_then(V::as_str) {
+                let u = v.trim().trim_end_matches('/').to_owned();
+                if !u.is_empty() && !valid_https(&u) {
+                    return resp(req, 400, json!({"error":"public_url must be a valid https:// origin"}));
+                }
+                cfg["public_url"] = V::String(u.clone());
+                tunnel_changed = true;
+                changes.push(format!("public_url={u}"));
+            }
+            if let Some(v) = body.get("vps_host").and_then(V::as_str) {
+                cfg["vps_host"] = V::String(v.trim().into());
+                tunnel_changed = true;
+            }
+            if let Some(v) = body.get("vps_remote_port").and_then(V::as_u64) {
+                if !(1024..=65535).contains(&v) {
+                    return resp(req, 400, json!({"error":"vps_remote_port must be 1024..65535"}));
+                }
+                cfg["vps_remote_port"] = json!(v);
+                tunnel_changed = true;
+            }
+            if let Some(v) = body.get("vps_key").and_then(V::as_str) {
+                cfg["vps_key"] = V::String(v.trim().into());
+                tunnel_changed = true;
+            }
+            let prev_public = c.public.clone();
+            let new_public = s(&cfg, "public_url", "").trim_end_matches('/').to_owned();
+            if let Err(e) = c.app.update_cfg(cfg) {
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
+            }
+            c.public = new_public;
+            if let Err(e) = policy.refresh(&c) {
+                c.public = prev_public;
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
+            }
+            if tunnel_changed
+                && let Err(e) = os::tunnel_start(
+                    &c.app.cfg,
+                    c.port,
+                    c.tunnel.clone(),
+                    c.tunnel_epoch.clone(),
+                )
+            {
+                c.log_activity(
+                    "config",
+                    "tunnel_start",
+                    changes.join(", "),
+                    false,
+                    0,
+                    Some(format!("{e:#}")),
+                );
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
+            }
+            c.log_activity("config", "config_update", changes.join(", "), true, 0, None);
+            resp(req, 200, json!({"ok": true}))
+        }
+        (Method::Post, "/api/tunnel/restart") => {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            match os::tunnel_start(
+                &c.app.cfg,
+                c.port,
+                c.tunnel.clone(),
+                c.tunnel_epoch.clone(),
+            ) {
+                Ok(()) => {
+                    c.log_activity("config", "tunnel_restart", "Туннель перезапущен".into(), true, 0, None);
+                    resp(req, 200, json!({"ok": true}));
+                }
+                Err(e) => {
+                    c.log_activity("config", "tunnel_restart", String::new(), false, 0, Some(format!("{e:#}")));
+                    resp(req, 400, json!({"error": format!("{e:#}")}));
+                }
+            }
+        }
+        (Method::Post, "/api/workspaces") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
+            };
+            let action = s(&body, "action", "");
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = c.app.cfg.clone();
+            let detail;
+            match action {
+                "add" => {
+                    let raw_path = s(&body, "path", "").trim().to_string();
+                    if raw_path.is_empty() {
+                        return resp(req, 400, json!({"error":"укажите путь к папке"}));
+                    }
+                    let req_alias = s(&body, "alias", "").trim();
+                    let alias = if req_alias.is_empty() {
+                        let folder_name = Path::new(&raw_path)
+                            .file_name()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or("project");
+                        make_alias(folder_name, &c.app.roots)
+                    } else {
+                        req_alias.to_string()
+                    };
+                    if let Some(map) = cfg["workspaces"].as_object_mut() {
+                        map.insert(alias.clone(), V::String(raw_path.clone()));
+                    }
+                    detail = format!("add @{alias} = {raw_path}");
+                }
+                "remove" => {
+                    let alias = s(&body, "alias", "");
+                    if c.app.roots.len() <= 1 {
+                        return resp(req, 400, json!({"error":"должна остаться хотя бы одна папка"}));
+                    }
+                    let was_default = s(&cfg, "default_workspace", "") == alias;
+                    let mut new_default = None;
+                    if let Some(map) = cfg["workspaces"].as_object_mut() {
+                        if map.remove(alias).is_none() {
+                            return resp(req, 400, json!({"error":"неизвестный алиас"}));
+                        }
+                        if was_default {
+                            new_default = map.keys().next().cloned();
+                        }
+                    }
+                    if let Some(first) = new_default {
+                        cfg["default_workspace"] = V::String(first);
+                    }
+                    if let Some(arr) = cfg["readonly_workspaces"].as_array_mut() {
+                        arr.retain(|v| v.as_str() != Some(alias));
+                    }
+                    detail = format!("remove @{alias}");
+                }
+                "default" => {
+                    let alias = s(&body, "alias", "");
+                    if !c.app.roots.contains_key(alias) {
+                        return resp(req, 400, json!({"error":"неизвестный алиас"}));
+                    }
+                    cfg["default_workspace"] = V::String(alias.into());
+                    detail = format!("default @{alias}");
+                }
+                "toggle_ro" => {
+                    let alias = s(&body, "alias", "");
+                    if !c.app.roots.contains_key(alias) {
+                        return resp(req, 400, json!({"error":"неизвестный алиас"}));
+                    }
+                    let mut list: Vec<String> = cfg["readonly_workspaces"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    if let Some(pos) = list.iter().position(|x| x == alias) {
+                        list.remove(pos);
+                        detail = format!("@{alias} -> RW");
+                    } else {
+                        list.push(alias.to_string());
+                        detail = format!("@{alias} -> RO");
+                    }
+                    cfg["readonly_workspaces"] = json!(list);
+                }
+                _ => return resp(req, 400, json!({"error":"unknown action"})),
+            }
+            if let Err(e) = c.app.update_cfg(cfg) {
+                return resp(req, 400, json!({"error": format!("{e:#}")}));
+            }
+            c.log_activity("config", "workspaces", detail, true, 0, None);
+            resp(req, 200, json!({"ok": true}));
+        }
+        (Method::Get, "/api/activity") => {
+            let since: u64 = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("since="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let items: Vec<V> = c
+                .activity
+                .iter()
+                .filter(|e| e.id > since)
+                .map(ActivityEvent::to_json)
+                .collect();
+            resp(req, 200, json!({"items": items}));
+        }
+        (Method::Get, "/api/changes") => {
+            let c = core.lock().unwrap_or_else(|e| e.into_inner());
+            match c.app.files("list_changes", &json!({"limit": 40})) {
+                Ok(v) => resp(req, 200, v),
+                Err(e) => resp(req, 500, json!({"error": format!("{e:#}")})),
+            }
+        }
+        (Method::Post, "/api/undo") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
+            };
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let cid = body.get("change_id").and_then(V::as_u64);
+            let force = body.get("force").and_then(V::as_bool).unwrap_or(false);
+            let args = match cid {
+                Some(id) => json!({"change_id": id, "force": force}),
+                None => json!({"force": force}),
+            };
+            match c.app.files("undo_change", &args) {
+                Ok(v) => {
+                    c.log_activity("config", "undo_change", format!("id={cid:?}"), true, 0, None);
+                    resp(req, 200, v);
+                }
+                Err(e) => {
+                    c.log_activity("config", "undo_change", format!("id={cid:?}"), false, 0, Some(format!("{e:#}")));
+                    resp(req, 409, json!({"error": format!("{e:#}")}));
+                }
+            }
+        }
+        (Method::Get, "/api/processes") => {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let c = &mut *c;
+            match c.tasks.tool(&c.app, "list_processes", &json!({})) {
+                Ok(v) => resp(req, 200, v),
+                Err(e) => resp(req, 500, json!({"error": format!("{e:#}")})),
+            }
+        }
+        (Method::Post, "/api/processes/stop") => {
+            let body = match read_json_body(&mut req) {
+                Ok(v) => v,
+                Err(e) => return resp(req, 400, json!({"error": format!("{e:#}")})),
+            };
+            let pid = s(&body, "process_id", "").to_string();
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            let c = &mut *c;
+            match c
+                .tasks
+                .tool(&c.app, "stop_process", &json!({"process_id": pid}))
+            {
+                Ok(v) => {
+                    c.log_activity("config", "stop_process", pid, true, 0, None);
+                    resp(req, 200, v);
+                }
+                Err(e) => resp(req, 400, json!({"error": format!("{e:#}")})),
+            }
+        }
+        (Method::Get, "/api/tools") => {
+            let c = core.lock().unwrap_or_else(|e| e.into_inner());
+            resp(req, 200, json!(c.list()));
+        }
+        _ => resp(req, 404, json!({"error":"not found"})),
     }
 }
 fn serve(mut core: Core) -> Result<()> {
@@ -796,7 +1322,12 @@ fn serve(mut core: Core) -> Result<()> {
     );
     let dash = Server::http(("127.0.0.1", dp))
         .map_err(|e| anyhow!("dashboard port {dp} unavailable: {e}"))?;
-    os::tunnel(&core.app.cfg, core.port, core.tunnel.clone())?;
+    os::tunnel_start(
+        &core.app.cfg,
+        core.port,
+        core.tunnel.clone(),
+        core.tunnel_epoch.clone(),
+    )?;
     eprintln!(
         "Open Notion Bridge Rust {VER}\nDashboard: http://127.0.0.1:{dp}/\nMCP: http://127.0.0.1:{}/mcp",
         core.port
@@ -869,12 +1400,17 @@ fn http(
 ) {
     let path = req.url().to_owned();
     let host = hd(&req, "Host").unwrap_or_default().to_ascii_lowercase();
-    if !p.host.contains(&host) {
+    let (host_ok, origin_ok, cur_token) = {
+        let a = p.auth.read().unwrap_or_else(|e| e.into_inner());
+        let h_ok = a.host.contains(&host);
+        let o_ok = !req.headers().iter().any(|h| h.field.equiv("Origin"))
+            || hd(&req, "Origin").is_some_and(|o| a.origin.contains(&o.to_ascii_lowercase()));
+        (h_ok, o_ok, a.token.clone())
+    };
+    if !host_ok {
         return resp(req, 421, json!({"error":"host not allowed"}));
     }
-    if req.headers().iter().any(|h| h.field.equiv("Origin"))
-        && !hd(&req, "Origin").is_some_and(|o| p.origin.contains(&o.to_ascii_lowercase()))
-    {
+    if !origin_ok {
         return resp(req, 403, json!({"error":"origin not allowed"}));
     }
     if path == "/healthz" && req.method() == &Method::Get {
@@ -905,7 +1441,7 @@ fn http(
             .strip_prefix("Bearer ")
             .unwrap_or("")
             .as_bytes(),
-        p.token.as_bytes(),
+        cur_token.as_bytes(),
     ) {
         let mut a = attempts.lock().unwrap_or_else(|e| e.into_inner());
         while a

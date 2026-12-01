@@ -8,7 +8,10 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -865,7 +868,13 @@ pub fn screenshot(monitor: usize, max_width: usize) -> Result<Vec<u8>> {
     }
 }
 /// Only an explicitly configured route for the authenticated MCP port. Never forwards the admin port.
-pub fn tunnel(cfg: &V, port: u16, state: Arc<Mutex<String>>) -> Result<()> {
+pub fn tunnel_start(
+    cfg: &V,
+    port: u16,
+    state: Arc<Mutex<String>>,
+    epoch: Arc<AtomicU64>,
+) -> Result<()> {
+    let my_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
     let mode = s(cfg, "tunnel_mode", "none");
     let set = |v: &str| *state.lock().unwrap_or_else(|e| e.into_inner()) = v.into();
     match mode {
@@ -909,8 +918,8 @@ pub fn tunnel(cfg: &V, port: u16, state: Arc<Mutex<String>>) -> Result<()> {
     }
     set("vps: starting");
     thread::spawn(move || {
-        let mut delay = 2;
-        loop {
+        let mut delay = 2u64;
+        while epoch.load(Ordering::SeqCst) == my_epoch {
             let mut ssh = Command::new("ssh");
             ssh.args([
                 "-N",
@@ -943,11 +952,30 @@ pub fn tunnel(cfg: &V, port: u16, state: Arc<Mutex<String>>) -> Result<()> {
             if let Ok((mut child, group)) = spawn(&mut ssh) {
                 *state.lock().unwrap_or_else(|e| e.into_inner()) =
                     "vps: SSH process running (HTTPS not probed)".into();
-                let _ = child.wait();
+                loop {
+                    if epoch.load(Ordering::SeqCst) != my_epoch {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(group);
+                        return;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(250)),
+                    }
+                }
                 drop(group);
             }
+            if epoch.load(Ordering::SeqCst) != my_epoch {
+                return;
+            }
             *state.lock().unwrap_or_else(|e| e.into_inner()) = format!("vps: retry in {delay}s");
-            thread::sleep(Duration::from_secs(delay));
+            for _ in 0..(delay * 4) {
+                if epoch.load(Ordering::SeqCst) != my_epoch {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
             delay = if began.elapsed() > Duration::from_secs(60) {
                 2
             } else {
