@@ -115,6 +115,8 @@ RECIPE = r'''def run(app):
         if int(raw.ObjectType) != 2:
             raise ValueError('Not a supported SPW comment row (ObjectType=2)')
         return casted(raw, 'ISpecificationCommentObject')
+    def text_str(v):
+        return str(v.Str) if hasattr(v, 'Str') else str(v)
     def selection(doc):
         if a['kind'] == 'roughness':
             v = view(doc, a['view'])
@@ -128,16 +130,16 @@ RECIPE = r'''def run(app):
                 raise ValueError('Expected exactly one roughness with that reference in the selected view')
             o = found[0]
             param = casted(o, 'IRoughParams')
-            return o, param, str(param.RoughParamText)
+            return o, param, text_str(param.RoughParamText)
         obj = row(doc, a['row'])
         cols = [obj.Columns.Item(i) for i in range(count(obj.Columns))]
         found = [c for c in cols if int(c.ColumnType) == a['column']]
         if len(found) != 1:
             raise ValueError('Expected exactly one column of that type')
         text = found[0].Text
-        if '\r' in str(text.Str) or '\n' in str(text.Str):
+        if '\r' in text_str(text) or '\n' in text_str(text):
             raise ValueError('Multiline SPW cell is read-only in this adapter')
-        return obj, text, str(text.Str)
+        return obj, text, text_str(text)
     def open_copy(readonly):
         docs = casted(app.Documents, 'IDocuments')
         d = docs.Open(a['input'], False, readonly)
@@ -149,17 +151,20 @@ RECIPE = r'''def run(app):
     def inspect_doc(d):
         if a['spec']:
             sd = casted(d.SpecificationDescriptions.Item(a['description']), 'ISpecificationDescription')
-            total = count(sd.Objects)
+            objs = casted(sd.Objects, 'ISpecificationBaseObjects')
+            total = count(objs)
             rows = []
             for i in range(a['offset'], min(total, a['offset'] + a['limit'])):
-                ob = sd.Objects.Item(i)
-                t = int(ob.ObjectType)
+                ob = casted(objs.Item(i), 'ISpecificationBaseObject')
+                t = int(getattr(ob, 'ObjectType', 0))
                 rec = {'index': i, 'object_type': t}
-                if t == 2:
-                    co = casted(ob, 'ISpecificationCommentObject').Columns
-                    rec['columns'] = [{'type': int(co.Item(j).ColumnType), 'text': str(co.Item(j).Text.Str)[:1024]}
+                try:
+                    co = casted(ob.Columns, 'ISpecificationColumns')
+                    rec['columns'] = [{'type': int(co.Item(j).ColumnType), 'text': text_str(co.Item(j).Text)[:1024]}
                                       for j in range(min(count(co), 32))]
                     rec['columns_truncated'] = count(co) > 32
+                except Exception:
+                    pass
                 rows.append(rec)
             return {'kind': 'spw', 'total': total, 'items': rows}
         views = casted(d.ViewsAndLayersManager.Views, 'IViews')
@@ -174,7 +179,7 @@ RECIPE = r'''def run(app):
                          'circles': count(dc.Circles), 'leaders': count(sc.Leaders), 'hatches': count(dc.Hatches),
                          'linear_dims': count(sc.LineDimensions), 'angle_dims': count(sc.AngleDimensions),
                          'rough_count': count(rs), 'roughs': [{'reference': int(rs.Item(j).Reference),
-                         'text': str(casted(rs.Item(j), 'IRoughParams').RoughParamText)[:160]}
+                         'text': text_str(casted(rs.Item(j), 'IRoughParams').RoughParamText)[:160]}
                          for j in range(min(count(rs), 24))]})
         return {'kind': 'cdw', 'total': total, 'items': rows}
     if a['op'] == 'inspect':
@@ -191,7 +196,10 @@ RECIPE = r'''def run(app):
                 raise ValueError('Old value does not match; nothing published')
             if not a['preview']:
                 if a['kind'] == 'roughness':
-                    target.RoughParamText = a['new']
+                    if hasattr(target.RoughParamText, 'Str'):
+                        target.RoughParamText.Str = a['new']
+                    else:
+                        target.RoughParamText = a['new']
                 else:
                     target.Str = a['new']
                 obj.Update()
