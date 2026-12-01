@@ -71,6 +71,22 @@ def default_alias() -> str:
     return runtime.config.get("default_workspace") or next(iter(runtime.config.get("workspaces") or {"main": ""}))
 
 
+def reference_roots():
+    aliases = set(runtime.config.get("readonly_workspaces") or [])
+    return [p for a, p in workspaces().items() if a in aliases]
+
+
+def is_reference(p):
+    return any(is_within(p, r) for r in reference_roots())
+
+
+def guard_reference_write(p):
+    if runtime.config.get("readonly_workspaces"):
+        p = Path(os.path.realpath(str(p)))
+        if any(is_within(p, r) or is_within(r, p) for r in reference_roots()):
+            raise PathError("Read-only reference folder: changing it or a containing folder is not allowed.")
+
+
 def check_workspace_root(p: str) -> Path:
     """Validate a folder before it becomes a workspace (used by the dashboard)."""
     root = Path(os.path.realpath(os.path.expanduser(p)))
@@ -185,7 +201,8 @@ def _check_component(comp: str, original: str):
         raise PathError(f"Invalid path '{original}': {comp!r} is a reserved Windows device name.")
 
 
-def resolve(path_str: str, *, write: bool = False, must_exist: bool = False, allow_root: bool = True) -> Resolved:
+def resolve(path_str: str, *, write: bool = False, must_exist: bool = False, allow_root: bool = True,
+            reject_links: bool = False) -> Resolved:
     original = path_str
     s = (path_str or "").strip()
     if s in ("", "./", ".\\"):
@@ -243,6 +260,8 @@ def resolve(path_str: str, *, write: bool = False, must_exist: bool = False, all
         raise PathError(f"Workspace folder does not exist: {root}")
 
     resolved = Path(os.path.realpath(str(candidate)))
+    if reject_links and _norm(resolved) != _norm(os.path.abspath(candidate)):
+        raise PathError("This tracked operation requires the actual workspace path, not a link or junction.")
     if not is_within(resolved, root):
         raise PathError(f"Access denied: '{original}' resolves outside workspace @{alias} ({root}).")
     rel = os.path.relpath(str(resolved), str(root)).replace("\\", "/")
@@ -257,6 +276,8 @@ def resolve(path_str: str, *, write: bool = False, must_exist: bool = False, all
         raise PathError(f"Access denied: '{rel}' is protected by the secrets deny-list (deny_globs in config.json).")
     if write and is_write_denied(rel):
         raise PathError(f"Writing to '{rel}' is not allowed (git internals). Use the git tools.")
+    if write:
+        guard_reference_write(resolved)
     if must_exist and not resolved.exists():
         raise FileNotFoundError(f"Not found: '{original}'")
     return Resolved(resolved, alias, root, rel)
