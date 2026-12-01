@@ -109,9 +109,10 @@ RECIPE = r'''def run(app):
         return casted(doc.ViewsAndLayersManager.Views.ViewByNumber(number), 'IView')
     def row(obj, idx):
         d = casted(obj.SpecificationDescriptions.Item(a['description']), 'ISpecificationDescription')
-        if not 0 <= idx < count(d.Objects):
+        objs = casted(getattr(d, 'BaseObjects', None) or d.Objects, 'ISpecificationBaseObjects')
+        if not 0 <= idx < count(objs):
             raise ValueError('SPW object index not found')
-        raw = d.Objects.Item(idx)
+        raw = objs.Item(idx)
         if int(raw.ObjectType) != 2:
             raise ValueError('Not a supported SPW comment row (ObjectType=2)')
         return casted(raw, 'ISpecificationCommentObject')
@@ -151,7 +152,7 @@ RECIPE = r'''def run(app):
     def inspect_doc(d):
         if a['spec']:
             sd = casted(d.SpecificationDescriptions.Item(a['description']), 'ISpecificationDescription')
-            objs = casted(sd.Objects, 'ISpecificationBaseObjects')
+            objs = casted(getattr(sd, 'BaseObjects', None) or sd.Objects, 'ISpecificationBaseObjects')
             total = count(objs)
             rows = []
             for i in range(a['offset'], min(total, a['offset'] + a['limit'])):
