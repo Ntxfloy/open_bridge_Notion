@@ -69,10 +69,13 @@ def default_config() -> dict:
         "token": "",                 # generated on first start
         "mode": "developer",         # safe | developer | agent
         "workspaces": {},            # alias -> absolute folder path
+        "readonly_workspaces": [],   # reference aliases: never edit via file/history/git tools
+        "kompas_live": False,        # explicitly opt in to fixed live CAD recipes on Windows
+        "allow_programs_with_readonly_workspaces": False,  # only with OS-level protection
         "default_workspace": "",
         "tunnel_mode": "auto",       # auto | cloudflared | pinggy | ngrok | named | vps | external | none
         "cloudflare_tunnel_token": "",
-        "public_url": "",            # for ngrok/named/vps/external tunnels, e.g. https://185-179-154-40.sslip.io
+        "public_url": "",            # public base for a configured tunnel
         "ngrok_path": "",            # optional full path to ngrok.exe
         "vps_host": "",              # for vps mode: user@host (SSH reverse tunnel)
         "vps_remote_port": 18767,    # for vps mode: remote loopback port on VPS
@@ -190,6 +193,14 @@ def validate(raw: dict):
         warnings.append(f"No workspace configured: using {clean['main']}. Choose a project folder in the dashboard.")
         changed = True
     out["workspaces"] = clean
+    refs = cfg.get("readonly_workspaces", [])
+    if not isinstance(refs, list) or any(not isinstance(a, str) or a not in clean for a in refs):
+        warnings.append("Invalid readonly_workspaces: choose configured aliases. Bridge switched to safe mode.")
+        out["mode"] = "safe"
+        changed = True
+    out["readonly_workspaces"] = sorted(set(_as_str_list(refs, [])))
+    out["allow_programs_with_readonly_workspaces"] = cfg.get("allow_programs_with_readonly_workspaces") is True
+    out["kompas_live"] = cfg.get("kompas_live") is True
     dw = cfg.get("default_workspace")
     out["default_workspace"] = dw if dw in clean else next(iter(clean))
 
@@ -211,7 +222,7 @@ def validate(raw: dict):
     cc = str(cfg.get("confirm_commands", d["confirm_commands"])).lower()
     out["confirm_commands"] = cc if cc in VALID_CONFIRM else "dangerous"
     ats = cfg.get("approval_timeout_sec")
-    if ats == 180:  # 2.0.0 default was longer than the client's own timeout -> the call failed with "Request timed out"
+    if ats == 180:
         ats = d["approval_timeout_sec"]
     out["approval_timeout_sec"] = _as_int(ats, d["approval_timeout_sec"], 10, 3600)
     out["scrub_env"] = bool(cfg.get("scrub_env", True))
@@ -229,7 +240,7 @@ def validate(raw: dict):
     out["disabled_tools"] = _as_str_list(cfg.get("disabled_tools"), [])
     out["open_dashboard_on_start"] = bool(cfg.get("open_dashboard_on_start", False))
     if out != raw:
-        changed = changed or any(k not in raw for k in d)
+        changed = changed or not isinstance(raw, dict) or any(k not in raw for k in d)
     return out, warnings, changed
 
 
@@ -241,7 +252,7 @@ def load_config():
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
                     raw = json.load(f)
-            except Exception as e:  # corrupted file: keep a copy, start from defaults
+            except Exception as e:
                 bad = CONFIG_FILE.with_suffix(".json.corrupt")
                 try:
                     os.replace(CONFIG_FILE, bad)

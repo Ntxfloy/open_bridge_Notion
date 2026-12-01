@@ -63,8 +63,8 @@ def build_tectonic(main: Path, exe: str, timeout: int):
     cwd, stem = main.parent, main.stem
     deadline = time.time() + timeout
     code, out = _run([exe, "-X", "compile", main.name, "--keep-logs", "--synctex", "--untrusted"], cwd, timeout, deadline)
-    if code == 2 and "unexpected argument" in out:  # very old tectonic without the V2 CLI
-        code, out = _run([exe, "--keep-logs", "--synctex", main.name], cwd, timeout, deadline)
+    if code == 2 and "unexpected argument" in out:
+        return {"ok": False, "error": "This Tectonic version does not support --untrusted. Upgrade before compiling."}
     res = parse_log(cwd / f"{stem}.log")
     if not (cwd / f"{stem}.log").exists():
         res["errors"] = []
@@ -75,7 +75,6 @@ def build_tectonic(main: Path, exe: str, timeout: int):
     if code not in (0,) and not res["errors"]:
         tail = [l for l in out.split("\n") if l.strip().startswith("error")][-3:] or out.strip().split("\n")[-3:]
         res["errors"].append({"msg": " / ".join(t.strip() for t in tail)[:400] or f"tectonic exit {code}"})
-    # Tectonic's log has no "Output written" line: fill file:line for "! ..." errors and the page count
     for e in res["errors"]:
         if e.get("line") and not e.get("file"):
             e["file"] = main.name
@@ -84,12 +83,14 @@ def build_tectonic(main: Path, exe: str, timeout: int):
         res["pages"] = _pdf_pages(pdf)
     res["engine"] = "tectonic"
     res["steps"] = [("tectonic (auto reruns + bibtex)", code)]
-    res["pdf"] = pdf.name if pdf.exists() and code == 0 else None
+    res["pdf"] = pdf.name if pdf.exists() and code == 0 and not res["errors"] else None
     res["ok"] = bool(res["pdf"]) and not res["errors"]
     return res
 
 
 def build(main: Path, engine: str = "auto", timeout: int = 300):
+    if engine not in ("auto", "tectonic", "pdflatex", "xelatex", "lualatex"):
+        raise ValueError("Unknown LaTeX engine.")
     cwd = main.parent
     stem = main.stem
     text = main.read_text(encoding="utf-8", errors="replace")
@@ -101,12 +102,13 @@ def build(main: Path, engine: str = "auto", timeout: int = 300):
     eng = pick_engine(text, engine)
     if engine == "auto" and not shutil.which("latexmk") and not shutil.which(eng):
         exe = find_tectonic()
-        if exe:  # no TeX Live / MiKTeX, but Tectonic is installed
+        if exe:
             return build_tectonic(main, exe, timeout)
     deadline = time.time() + timeout
     steps = []
     common = ["-interaction=nonstopmode", "-file-line-error", "-synctex=1", "-no-shell-escape"]
     used_latexmk = False
+    required_from = 0
     if shutil.which("latexmk"):
         flag = {"pdflatex": "-pdf", "xelatex": "-xelatex", "lualatex": "-lualatex"}.get(eng, "-pdf")
         args = ["latexmk", flag, "-f", "-silent"] + [f"-latexoption={o}" for o in common] + [main.name]
@@ -114,6 +116,7 @@ def build(main: Path, engine: str = "auto", timeout: int = 300):
         steps.append(("latexmk", code))
         if code == -2 or re.search(r"(perl|script engine).{0,40}(not found|could not|cannot)", out, re.I):
             steps.append(("latexmk unavailable (Perl missing?) -> manual build", None))
+            required_from = len(steps)
         else:
             used_latexmk = True
     if not used_latexmk:
@@ -139,7 +142,10 @@ def build(main: Path, engine: str = "auto", timeout: int = 300):
     res["engine"] = eng
     res["steps"] = steps
     pdf = cwd / f"{stem}.pdf"
-    res["pdf"] = pdf.name if pdf.exists() else None
+    failed = [(name, rc) for name, rc in steps[required_from:] if rc not in (0, None)]
+    if failed and not res["errors"]:
+        res["errors"].append({"msg": "; ".join(f"{name} exited with {rc}" for name, rc in failed)})
+    res["pdf"] = pdf.name if pdf.is_file() and not failed and not res["errors"] else None
     res["ok"] = bool(res["pdf"]) and not res["errors"]
     return res
 
@@ -149,7 +155,7 @@ def _unwrap(log: str) -> list:
     buf = ""
     for ln in lines:
         buf += ln
-        if len(ln) == 79:  # TeX hard-wraps at max_print_line
+        if len(ln) == 79:
             continue
         out.append(buf)
         buf = ""
