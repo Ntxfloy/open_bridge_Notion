@@ -67,7 +67,8 @@ class Fingerprints:
         key = str(r.path), r.alias, image
         if key in self.cache:
             return self.cache[key]
-        size = r.path.stat().st_size
+        pre = r.path.stat()
+        size = pre.st_size
         if not r.path.is_file() or size > MAX_FILE or size > self.left:
             raise ValueError("Not a regular file, or fingerprint size budget exceeded.")
         with r.path.open("rb") as stream:
@@ -97,7 +98,7 @@ class Fingerprints:
             new = r.path.stat()
             def signature(s):
                 return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
-            if used != size or signature(old) != signature(new):
+            if used != size or signature(pre) != signature(new):
                 raise ValueError("File changed while fingerprinting; try again.")
         self.cache[key] = rec
         return rec

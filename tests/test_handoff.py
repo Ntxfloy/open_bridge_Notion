@@ -123,9 +123,12 @@ class Handoff(unittest.TestCase):
         (self.other/'other.txt').touch()
         with self.assertRaises(ValueError): cp.save('.','other','goal','next',['@other/other.txt'],0)
         with self.assertRaises(ValueError): cp.save('.','oops','token='+runtime.config['token'],'next',['drawing.txt'],0)
-        with sqlite3.connect(cp.db_path()) as db:
+        db=sqlite3.connect(cp.db_path())
+        try:
             payload,=db.execute('select payload from checkpoints').fetchone()
             self.assertNotIn('unique raw document',payload); self.assertNotIn(runtime.config['token'],payload)
+        finally:
+            db.close()
 
     def test_subproject_relative_paths_and_pages(self):
         (self.root/'a').mkdir(); (self.root/'a/source').write_text('v1')
