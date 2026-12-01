@@ -4,3 +4,5 @@ Cargo.lock text eol=lf
 .cargo/config.toml text eol=lf
 windows-x64/*.exe binary
 windows-x64/SHA256SUMS.txt text eol=lf
+legacy/** linguist-vendored
+Cargo.lock linguist-generated
