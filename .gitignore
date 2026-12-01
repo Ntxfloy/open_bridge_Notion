@@ -26,3 +26,11 @@ scripts/
 build/
 dist/
 *.spec
+
+# Rust build cache and strictly local test workspaces
+/target/
+/qa-native-local/
+/qa-native-release/
+bridge-rust.json
+.bridge-rust-state/
+!windows-x64/OpenNotionBridge-Rust.exe

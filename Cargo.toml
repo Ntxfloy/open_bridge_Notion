@@ -1,0 +1,41 @@
+[package]
+name = "open-notion-bridge"
+version = "3.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "OpenNotionBridge-Rust"
+path = "native/main.rs"
+
+[features]
+default = []
+kompas = ["windows/Win32_System_Com", "windows/Win32_System_Ole", "windows/Win32_System_Variant", "windows/Win32_System_Com_StructuredStorage"]
+
+[dependencies]
+similar = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lopdf = { version = "0.38", default-features = false }
+serde_json = "1"
+sha2 = "0.11"
+getrandom = "0.3"
+encoding_rs = "0.8"
+regex = "1"
+tempfile = "3"
+tiny_http = "0.12"
+diffy = "0.4"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+quick-xml = "0.38"
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
