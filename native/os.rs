@@ -702,7 +702,11 @@ impl Tasks {
             #[cfg(windows)]
             let mut c = {
                 let mut p = Command::new("powershell.exe");
-                p.args(["-NoProfile", "-NonInteractive", "-Command", label]);
+                let wrapped = format!(
+                    "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {label}"
+                );
+                p.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+                p.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
                 p
             };
             #[cfg(not(windows))]

@@ -720,11 +720,16 @@ fn rpc(core: &mut Core, msg: &V) -> Option<V> {
             };
             let empty = json!({});
             let a = p.get("arguments").unwrap_or(&empty);
-            let (text, err) = match core.call(name, a) {
+            let (mut text, err) = match core.call(name, a) {
                 Ok(V::String(s)) => (s, false),
                 Ok(x) => (x.to_string(), false),
                 Err(e) => (format!("{e:#}"), true),
             };
+            if let Some(tok) = core.app.cfg["token"].as_str().filter(|t| t.len() >= 16)
+                && text.contains(tok)
+            {
+                text = text.replace(tok, "[REDACTED: bridge secret]");
+            }
             json!({"content":[{"type":"text","text":text}],"isError":err})
         }
         "resources/list" | "prompts/list" => {
@@ -939,7 +944,11 @@ fn config_types(body: &V) -> Result<()> {
     for (key, value) in fields {
         let valid = match key.as_str() {
             "mode" | "tunnel_mode" | "public_url" | "vps_host" | "vps_key" => value.is_string(),
-            "allow_screen_capture" | "open_dashboard_on_start" | "kompas_live" | "allow_shell" => value.is_boolean(),
+            "allow_screen_capture"
+            | "open_dashboard_on_start"
+            | "kompas_live"
+            | "kompas_allow_activation"
+            | "allow_shell" => value.is_boolean(),
             "vps_remote_port" => value.as_u64().is_some_and(|n| (1024..=65535).contains(&n)),
             _ => false,
         };
@@ -1050,6 +1059,7 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 "allow_screen_capture": c.app.cfg["allow_screen_capture"] == true,
                 "open_dashboard_on_start": c.app.cfg["open_dashboard_on_start"] == true,
                 "kompas_live": c.app.cfg["kompas_live"] == true,
+                "kompas_allow_activation": c.app.cfg["kompas_allow_activation"] == true,
                 "allow_shell": c.app.cfg["allow_shell"] == true,
             });
             let cfg_path = c
@@ -1132,6 +1142,10 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                 cfg["kompas_live"] = V::Bool(v);
                 changes.push(format!("kompas_live={v}"));
             }
+            if let Some(v) = body.get("kompas_allow_activation").and_then(V::as_bool) {
+                cfg["kompas_allow_activation"] = V::Bool(v);
+                changes.push(format!("kompas_activation={v}"));
+            }
             if let Some(v) = body.get("allow_shell").and_then(V::as_bool) {
                 cfg["allow_shell"] = V::Bool(v);
                 changes.push(format!("allow_shell={v}"));
@@ -1193,6 +1207,30 @@ fn dashboard(mut req: Request, core: &Shared, policy: &Policy) {
                     c.log_activity("config", "tunnel_restart", String::new(), false, 0, None);
                     resp(req, 400, json!({"error": format!("{e:#}")}));
                 }
+            }
+        }
+        (Method::Post, "/api/workspaces/pick") => {
+            #[cfg(windows)]
+            {
+                let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Выберите папку проекта'; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Write-Output $f.SelectedPath }";
+                match std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-STA", "-Command", script])
+                    .output()
+                {
+                    Ok(o) => {
+                        let sel = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if sel.is_empty() {
+                            resp(req, 200, json!({"cancelled": true}));
+                        } else {
+                            resp(req, 200, json!({"path": sel}));
+                        }
+                    }
+                    Err(e) => resp(req, 500, json!({"error": format!("{e:#}")})),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                resp(req, 400, json!({"error": "folder dialog is Windows-only"}));
             }
         }
         (Method::Post, "/api/workspaces") => {

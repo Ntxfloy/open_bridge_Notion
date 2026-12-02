@@ -274,7 +274,7 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
 .badge.warn{background:var(--status-warn-bg);color:var(--status-warn-text);border-color:transparent}
 .badge.err{background:var(--status-err-bg);color:var(--status-err-text);border-color:transparent}
 
-.ws-add{display:grid;grid-template-columns:130px minmax(0,1fr) auto;gap:8px;margin-top:12px}
+.ws-add{display:grid;grid-template-columns:125px minmax(0,1fr) auto auto;gap:8px;margin-top:12px}
 .field-err{font-size:12px;color:var(--status-err-text);margin-top:6px;display:none}
 .field-err.show{display:block}
 
@@ -553,6 +553,7 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
       <form class="ws-add" id="wsForm" novalidate>
         <input type="text" id="wsAlias" placeholder="алиас (необяз.)" aria-label="Алиас папки">
         <input type="text" id="wsPath" class="mono" placeholder="C:\Projects\my-app" aria-label="Путь к папке" required>
+        <button class="btn" id="pickWsBtn" type="button">Обзор...</button>
         <button class="btn btn-primary" id="addWsBtn" type="submit">Добавить</button>
       </form>
       <div class="field-err" id="wsErr" role="alert"></div>
@@ -590,6 +591,10 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
         <label class="toggle-row">
           <span>Живой КОМПАС-3D <small>Разрешить чтение, экспорт и правку копий CDW/SPW</small></span>
           <input type="checkbox" class="switch" id="chkKompas">
+        </label>
+        <label class="toggle-row">
+          <span>Автозапуск КОМПАС-3D <small>Поднимать КОМПАС в фоне по COM без открытого окна</small></span>
+          <input type="checkbox" class="switch" id="chkKompasAct">
         </label>
         <label class="toggle-row">
           <span>Скриншоты экрана <small>Разрешить инструмент <code>take_screenshot</code></small></span>
@@ -675,8 +680,8 @@ function paintSetting(key, value) {
       el.querySelector('input').checked = selected;
     });
   } else {
-    const id = key === 'allow_screen_capture' ? '#chkScreen' : (key === 'kompas_live' ? '#chkKompas' : (key === 'allow_shell' ? '#chkShell' : '#chkOpenDash'));
-    $(id).checked = !!value;
+    const map = {allow_screen_capture:'#chkScreen', kompas_live:'#chkKompas', kompas_allow_activation:'#chkKompasAct', allow_shell:'#chkShell', open_dashboard_on_start:'#chkOpenDash'};
+    if (map[key]) $(map[key]).checked = !!value;
   }
 }
 
@@ -823,7 +828,7 @@ async function loadStatus() {
       $('#vpsKey').value = cfg.vps_key || '';
     }
 
-    for (const [key,value] of Object.entries({mode:st.mode || 'safe', allow_shell:!!cfg.allow_shell, kompas_live:!!cfg.kompas_live, allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
+    for (const [key,value] of Object.entries({mode:st.mode || 'safe', allow_shell:!!cfg.allow_shell, kompas_live:!!cfg.kompas_live, kompas_allow_activation:!!cfg.kompas_allow_activation, allow_screen_capture:!!cfg.allow_screen_capture, open_dashboard_on_start:!!cfg.open_dashboard_on_start})) {
       if (!saving.has(key)) { lastSaved[key] = value; paintSetting(key,value); }
     }
 
@@ -1094,6 +1099,17 @@ async function saveSetting(key,value,controls) {
 $('#modeList').addEventListener('change', ev => saveSetting('mode',ev.target.value,[...document.querySelectorAll('input[name="mode"]')]));
 $('#chkShell').onchange = ev => saveSetting('allow_shell',ev.target.checked,[ev.target]);
 $('#chkKompas').onchange = ev => saveSetting('kompas_live',ev.target.checked,[ev.target]);
+$('#chkKompasAct').onchange = ev => saveSetting('kompas_allow_activation',ev.target.checked,[ev.target]);
+
+$('#pickWsBtn').onclick = async () => {
+  const btn = $('#pickWsBtn');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    const d = await api('/api/workspaces/pick', {method: 'POST', body: {}});
+    if (d.path) $('#wsPath').value = d.path;
+  } catch (e) { toast(e.message, true); }
+  finally { btn.removeAttribute('aria-busy'); }
+};
 $('#chkScreen').onchange = ev => saveSetting('allow_screen_capture',ev.target.checked,[ev.target]);
 $('#chkOpenDash').onchange = ev => saveSetting('open_dashboard_on_start',ev.target.checked,[ev.target]);
 
