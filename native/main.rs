@@ -7,6 +7,7 @@ mod project;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use project::{App, num, req, s};
 use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -819,6 +820,7 @@ struct PolicyAuth {
     host: Vec<String>,
     origin: Vec<String>,
     token: String,
+    public_url: String,
 }
 struct Policy {
     auth: RwLock<PolicyAuth>,
@@ -873,6 +875,7 @@ impl Policy {
             host: hosts,
             origin: origins,
             token,
+            public_url: public.trim_end_matches('/').to_owned(),
         })
     }
     fn new(c: &Core, dp: u16) -> Result<Self> {
@@ -1470,41 +1473,165 @@ fn serve(mut core: Core) -> Result<()> {
         }
     });
     let senders: Senders = Arc::default();
+    let oauth: OAuthStore = Arc::default();
     let attempts = Arc::new(Mutex::new(VecDeque::<Instant>::new()));
     for _ in 0..3 {
-        let (m, c, p, senders, attempts) = (
+        let (m, c, p, senders, attempts, oauth) = (
             m.clone(),
             core.clone(),
             policy.clone(),
             senders.clone(),
             attempts.clone(),
+            oauth.clone(),
         );
         thread::spawn(move || {
             for req in m.incoming_requests() {
-                http(req, &c, &p, &senders, &attempts);
+                http(req, &c, &p, &senders, &attempts, &oauth);
             }
         });
     }
     for r in m.incoming_requests() {
-        http(r, &core, &policy, &senders, &attempts)
+        http(r, &core, &policy, &senders, &attempts, &oauth)
     }
     Ok(())
 }
+struct OAuthClient {
+    redirect_uris: Vec<String>,
+}
+struct OAuthCode {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    expires_at: Instant,
+}
+#[derive(Default)]
+struct OAuthState {
+    clients: HashMap<String, OAuthClient>,
+    codes: HashMap<String, OAuthCode>,
+}
+type OAuthStore = Arc<Mutex<OAuthState>>;
+
+fn b64url(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(T[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(T[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn urldec(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn urlenc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_kv(s: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        m.insert(urldec(k), urldec(v));
+    }
+    m
+}
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn allowed_redirect_uri(u: &str) -> bool {
+    u.starts_with("https://")
+        || u.starts_with("http://localhost:")
+        || u.starts_with("http://localhost/")
+        || u.starts_with("http://127.0.0.1:")
+        || u.starts_with("http://127.0.0.1/")
+}
+
+fn oauth_authorize_html(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    code_challenge_method: &str,
+    err: Option<&str>,
+) -> Vec<u8> {
+    let err_html = err
+        .map(|e| format!("<p style=\"color:#f87171;margin:0 0 12px\">{}</p>", html_esc(e)))
+        .unwrap_or_default();
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Authorize Open Notion Bridge</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;max-width:420px;width:90%}}h2{{margin:0 0 8px;font-size:18px}}p{{font-size:13px;color:#94a3b8;line-height:1.45}}input{{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;margin:12px 0;font-size:14px}}button{{width:100%;padding:10px 14px;border-radius:8px;border:0;background:#22c55e;color:#052e16;font-weight:700;cursor:pointer;font-size:14px}}code{{background:#0f172a;padding:2px 5px;border-radius:4px}}</style></head><body><div class=\"card\"><h2>Open Notion Bridge OAuth</h2><p>Введите Bearer-токен из локальной панели моста (<code>http://127.0.0.1:8876/</code>), чтобы разрешить клиенту доступ к ПК.</p>{err_html}<form method=\"POST\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><input type=\"hidden\" name=\"code_challenge\" value=\"{}\"><input type=\"hidden\" name=\"code_challenge_method\" value=\"{}\"><input type=\"password\" name=\"bridge_token\" placeholder=\"Bearer-токен моста\" required autofocus><button type=\"submit\">Разрешить доступ</button></form></div></body></html>",
+        html_esc(client_id),
+        html_esc(redirect_uri),
+        html_esc(state),
+        html_esc(code_challenge),
+        html_esc(code_challenge_method),
+    )
+    .into_bytes()
+}
+
 fn http(
     mut req: Request,
     c: &Shared,
     p: &Policy,
     senders: &Senders,
     attempts: &Mutex<VecDeque<Instant>>,
+    oauth: &OAuthStore,
 ) {
     let path = req.url().to_owned();
+    let route = path.split('?').next().unwrap_or(&path);
     let host = hd(&req, "Host").unwrap_or_default().to_ascii_lowercase();
-    let (host_ok, origin_ok, cur_token) = {
+    let (host_ok, origin_ok, cur_token, public_url) = {
         let a = p.auth.read().unwrap_or_else(|e| e.into_inner());
         let h_ok = a.host.contains(&host);
         let o_ok = !req.headers().iter().any(|h| h.field.equiv("Origin"))
             || hd(&req, "Origin").is_some_and(|o| a.origin.contains(&o.to_ascii_lowercase()));
-        (h_ok, o_ok, a.token.clone())
+        (h_ok, o_ok, a.token.clone(), a.public_url.clone())
     };
     if !host_ok {
         return resp(req, 421, json!({"error":"host not allowed"}));
@@ -1512,8 +1639,275 @@ fn http(
     if !origin_ok {
         return resp(req, 403, json!({"error":"origin not allowed"}));
     }
-    if path == "/healthz" && req.method() == &Method::Get {
+    let issuer = if !public_url.is_empty() {
+        public_url
+    } else {
+        format!("http://{host}")
+    };
+    if route == "/healthz" && req.method() == &Method::Get {
         return resp(req, 200, json!({"ok":true,"version":VER}));
+    }
+    if matches!(
+        route,
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp"
+    ) && req.method() == &Method::Get
+    {
+        return resp(
+            req,
+            200,
+            json!({
+                "resource": format!("{issuer}/mcp"),
+                "authorization_servers": [issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["mcp"]
+            }),
+        );
+    }
+    if matches!(
+        route,
+        "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration"
+    ) && req.method() == &Method::Get
+    {
+        return resp(
+            req,
+            200,
+            json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+                "token_endpoint": format!("{issuer}/oauth/token"),
+                "registration_endpoint": format!("{issuer}/oauth/register"),
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+                "scopes_supported": ["mcp"]
+            }),
+        );
+    }
+    if route == "/oauth/register" && req.method() == &Method::Post {
+        let mut b = vec![];
+        if req.as_reader().take(65537).read_to_end(&mut b).is_err() || b.len() > 65536 {
+            return resp(req, 400, json!({"error":"invalid_client_metadata"}));
+        }
+        let body: V = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
+        let redirect_uris = body["redirect_uris"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(V::as_str)
+            .filter(|u| allowed_redirect_uri(u))
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if redirect_uris.is_empty() {
+            return resp(req, 400, json!({"error":"invalid_redirect_uri"}));
+        }
+        let Ok(client_id) = project::random() else {
+            return resp(req, 500, json!({"error":"server_error"}));
+        };
+        {
+            let mut st = oauth.lock().unwrap_or_else(|e| e.into_inner());
+            if st.clients.len() > 256 {
+                st.clients.clear();
+            }
+            st.clients.insert(
+                client_id.clone(),
+                OAuthClient {
+                    redirect_uris: redirect_uris.clone(),
+                },
+            );
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return resp(
+            req,
+            201,
+            json!({
+                "client_id": client_id,
+                "client_id_issued_at": now,
+                "redirect_uris": redirect_uris,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none"
+            }),
+        );
+    }
+    if route == "/oauth/authorize" && req.method() == &Method::Get {
+        let q = path.split_once('?').map(|(_, x)| x).unwrap_or("");
+        let params = parse_kv(q);
+        let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+        let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+        let state = params.get("state").map(String::as_str).unwrap_or("");
+        let code_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+        let method = params
+            .get("code_challenge_method")
+            .map(String::as_str)
+            .unwrap_or("S256");
+        let valid_client = {
+            let st = oauth.lock().unwrap_or_else(|e| e.into_inner());
+            !client_id.is_empty()
+                && allowed_redirect_uri(redirect_uri)
+                && method == "S256"
+                && !code_challenge.is_empty()
+                && st
+                    .clients
+                    .get(client_id)
+                    .is_none_or(|cl| cl.redirect_uris.iter().any(|u| u == redirect_uri))
+        };
+        if !valid_client {
+            return resp(req, 400, json!({"error":"invalid_request"}));
+        }
+        return response(
+            req,
+            200,
+            "text/html; charset=utf-8",
+            oauth_authorize_html(client_id, redirect_uri, state, code_challenge, method, None),
+            vec![hdr("Cache-Control", "no-store")],
+        );
+    }
+    if route == "/oauth/authorize" && req.method() == &Method::Post {
+        let mut b = vec![];
+        if req.as_reader().take(65537).read_to_end(&mut b).is_err() || b.len() > 65536 {
+            return resp(req, 400, json!({"error":"invalid_request"}));
+        }
+        let params = parse_kv(&String::from_utf8_lossy(&b));
+        let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+        let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+        let state = params.get("state").map(String::as_str).unwrap_or("");
+        let code_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+        let method = params
+            .get("code_challenge_method")
+            .map(String::as_str)
+            .unwrap_or("S256");
+        let bridge_token = params
+            .get("bridge_token")
+            .map(|x| x.trim().strip_prefix("Bearer ").unwrap_or(x.trim()))
+            .unwrap_or("");
+        if client_id.is_empty() || !allowed_redirect_uri(redirect_uri) || method != "S256" || code_challenge.is_empty() {
+            return resp(req, 400, json!({"error":"invalid_request"}));
+        }
+        if !same(bridge_token.as_bytes(), cur_token.as_bytes()) {
+            return response(
+                req,
+                403,
+                "text/html; charset=utf-8",
+                oauth_authorize_html(
+                    client_id,
+                    redirect_uri,
+                    state,
+                    code_challenge,
+                    method,
+                    Some("Неверный Bearer-токен моста."),
+                ),
+                vec![hdr("Cache-Control", "no-store")],
+            );
+        }
+        let Ok(code) = project::random() else {
+            return resp(req, 500, json!({"error":"server_error"}));
+        };
+        {
+            let mut st = oauth.lock().unwrap_or_else(|e| e.into_inner());
+            st.codes.retain(|_, v| v.expires_at > Instant::now());
+            st.codes.insert(
+                code.clone(),
+                OAuthCode {
+                    client_id: client_id.to_owned(),
+                    redirect_uri: redirect_uri.to_owned(),
+                    code_challenge: code_challenge.to_owned(),
+                    expires_at: Instant::now() + Duration::from_secs(300),
+                },
+            );
+        }
+        let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+        let loc = if state.is_empty() {
+            format!("{redirect_uri}{sep}code={}", urlenc(&code))
+        } else {
+            format!("{redirect_uri}{sep}code={}&state={}", urlenc(&code), urlenc(state))
+        };
+        return response(
+            req,
+            302,
+            "text/plain",
+            vec![],
+            vec![hdr("Location", &loc), hdr("Cache-Control", "no-store")],
+        );
+    }
+    if route == "/oauth/token" && req.method() == &Method::Post {
+        let mut b = vec![];
+        if req.as_reader().take(65537).read_to_end(&mut b).is_err() || b.len() > 65536 {
+            return resp(req, 400, json!({"error":"invalid_request"}));
+        }
+        let params = if hd(&req, "Content-Type")
+            .is_some_and(|c| c.to_ascii_lowercase().contains("application/json"))
+        {
+            serde_json::from_slice::<V>(&b)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .map(|o| {
+                    o.into_iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
+                        .collect::<HashMap<_, _>>()
+                })
+                .unwrap_or_default()
+        } else {
+            parse_kv(&String::from_utf8_lossy(&b))
+        };
+        let grant_type = params.get("grant_type").map(String::as_str).unwrap_or("");
+        if grant_type == "refresh_token" {
+            let rt = params.get("refresh_token").map(String::as_str).unwrap_or("");
+            if !same(rt.as_bytes(), cur_token.as_bytes()) {
+                return resp(req, 400, json!({"error":"invalid_grant"}));
+            }
+            return resp(
+                req,
+                200,
+                json!({
+                    "access_token": cur_token,
+                    "refresh_token": cur_token,
+                    "token_type": "Bearer",
+                    "expires_in": 86400,
+                    "scope": "mcp"
+                }),
+            );
+        }
+        if grant_type != "authorization_code" {
+            return resp(req, 400, json!({"error":"unsupported_grant_type"}));
+        }
+        let code = params.get("code").map(String::as_str).unwrap_or("");
+        let verifier = params.get("code_verifier").map(String::as_str).unwrap_or("");
+        let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+        let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
+        let entry = oauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .codes
+            .remove(code);
+        let Some(entry) = entry else {
+            return resp(req, 400, json!({"error":"invalid_grant"}));
+        };
+        if entry.expires_at < Instant::now()
+            || (!client_id.is_empty() && entry.client_id != client_id)
+            || (!redirect_uri.is_empty() && entry.redirect_uri != redirect_uri)
+        {
+            return resp(req, 400, json!({"error":"invalid_grant"}));
+        }
+        let digest = Sha256::digest(verifier.as_bytes());
+        let challenge = b64url(&digest);
+        if !same(challenge.as_bytes(), entry.code_challenge.as_bytes()) {
+            return resp(req, 400, json!({"error":"invalid_grant"}));
+        }
+        return resp(
+            req,
+            200,
+            json!({
+                "access_token": cur_token,
+                "refresh_token": cur_token,
+                "token_type": "Bearer",
+                "expires_in": 86400,
+                "scope": "mcp"
+            }),
+        );
     }
     if path == "/hello" {
         return resp(req, 404, json!({"error":"not found"}));
@@ -1558,7 +1952,10 @@ fn http(
             401,
             "application/json",
             b"{\"error\":\"bearer token required\"}".to_vec(),
-            vec![hdr("WWW-Authenticate", "Bearer")],
+            vec![hdr(
+                "WWW-Authenticate",
+                &format!("Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\""),
+            )],
         );
     }
     if path == "/sse" && req.method() == &Method::Get {
