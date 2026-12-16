@@ -280,6 +280,12 @@ const TOOLS: &[Spec] = &[
         false,
     ),
     (
+        "notify",
+        "Show a Windows desktop notification with sound on the host PC (e.g. when a task finishes).",
+        "title:s message!:s sound:b",
+        true,
+    ),
+    (
         "kompas_status",
         "Native COM backend and installed type-library availability; does not start CAD.",
         "",
@@ -617,6 +623,7 @@ impl Core {
                     self.app.navigation(n, a)
                 }
                 "get_file_url" | "take_screenshot" => self.share(a, n == "take_screenshot"),
+                "notify" => notify_desktop(a),
                 "run_command"
                 | "start_process"
                 | "list_processes"
@@ -1495,6 +1502,60 @@ fn serve(mut core: Core) -> Result<()> {
     }
     Ok(())
 }
+fn b64std(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn notify_desktop(a: &V) -> Result<V> {
+    let title = s(a, "title", "Open Notion Bridge")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let message = req(a, "message")?.chars().take(400).collect::<String>();
+    let sound = a.get("sound").and_then(V::as_bool).unwrap_or(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps_escape = |v: &str| v.replace('\'', "''");
+        let sound_cmd = if sound {
+            "[console]::beep(880,110);[console]::beep(1318,170);"
+        } else {
+            ""
+        };
+        let script = format!(
+            "{sound_cmd}Add-Type -AssemblyName System.Windows.Forms;Add-Type -AssemblyName System.Drawing;$n=New-Object System.Windows.Forms.NotifyIcon;$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;$n.ShowBalloonTip(5000,'{}','{}',[System.Windows.Forms.ToolTipIcon]::Info);Start-Sleep -Seconds 6;$n.Dispose()",
+            ps_escape(&title),
+            ps_escape(&message),
+        );
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let encoded = b64std(&utf16);
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("failed to launch notification")?;
+        return Ok(json!({"ok":true,"title":title,"message":message,"sound":sound}));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, message, sound);
+        Ok(json!({"ok":true,"notified":false,"reason":"non-windows"}))
+    }
+}
+
 struct OAuthClient {
     redirect_uris: Vec<String>,
 }
@@ -2096,6 +2157,7 @@ fn self_test() -> Result<()> {
     let mut c = Core::new(settings(&cfg)?)?;
     ensure!(
         c.list().len() == if cfg!(feature = "kompas") { 48 } else { 42 },
+        c.list().len() == if cfg!(feature = "kompas") { 49 } else { 43 },
         "catalog mismatch"
     );
     let a = c.call(
