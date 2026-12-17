@@ -1,5 +1,6 @@
 //! Black-box tests call the built Rust executable. They never start Python, a public tunnel or the installed bridge.
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,7 +14,20 @@ fn config(t: &Path, port: u16, dashboard: u16) -> PathBuf {
     let w = t.join("work");
     fs::create_dir_all(&w).unwrap();
     let f = t.join("bridge-rust.json");
-    fs::write(&f, serde_json::to_vec(&json!({"token":TOKEN,"mode":"developer","workspaces":{"test":w},"default_workspace":"test","mcp_port":port,"dashboard_port":dashboard,"tunnel_mode":"none","kompas_live":false})).unwrap()).unwrap();
+    let profile = json!({
+        "token": TOKEN,
+        "mode": "developer",
+        "workspaces": {"test": w},
+        "default_workspace": "test",
+        "mcp_port": port,
+        "dashboard_port": dashboard,
+        "tunnel_mode": "none",
+        "kompas_live": false,
+        "open_dashboard_on_start": false,
+        "allow_screen_capture": false,
+        "allow_shell": false
+    });
+    fs::write(&f, serde_json::to_vec(&profile).unwrap()).unwrap();
     f
 }
 struct ChildGuard(Child);
@@ -28,6 +42,7 @@ fn invoke(cfg: &Path, messages: &[Value]) -> Vec<Value> {
         Command::new(BIN)
             .args(["--stdio", "--config"])
             .arg(cfg)
+            .current_dir(cfg.parent().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -58,6 +73,88 @@ fn result(x: &Value) -> Value {
     assert_eq!(x["result"]["isError"], false, "{x}");
     serde_json::from_str(x["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
+#[test]
+fn native_exe_self_test_runs_to_completion() {
+    let temp = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .current_dir(temp.path())
+        .arg("--self-test")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "--self-test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PASS native self-test"));
+}
+
+#[test]
+fn stdio_catalog_reports_enabled_unique_tools_and_valid_schemas() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = config(t.path(), 18877, 18876);
+    // Product additions should not break a hard-coded count. Check the actual names,
+    // uniqueness, and consistency of discovery with status, including a filtered profile.
+    let mut baseline = None;
+    for filtered in [false, true] {
+        if filtered {
+            let mut profile: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+            profile["disabled_tools"] = json!(["notify", "find_files"]);
+            fs::write(&cfg, serde_json::to_vec(&profile).unwrap()).unwrap();
+        }
+        let replies = invoke(
+            &cfg,
+            &[
+                rpc(1, "tools/list", json!({})),
+                call(2, "get_status", json!({})),
+            ],
+        );
+        assert_eq!(replies.len(), 2);
+        let tools = replies[0]["result"]["tools"].as_array().unwrap();
+        let status = result(&replies[1]);
+        assert_eq!(status["tools"], tools.len());
+        let mut names = BTreeSet::new();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                !name.trim().is_empty() && names.insert(name.to_owned()),
+                "{name}"
+            );
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{name}: missing description"
+            );
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            let props = schema["properties"].as_object().unwrap();
+            for key in schema["required"].as_array().unwrap() {
+                assert!(props.contains_key(key.as_str().unwrap()), "{name}: {key}");
+            }
+        }
+        for core in [
+            "get_status",
+            "read_file",
+            "read_document",
+            "search_code",
+            "resume_work",
+        ] {
+            assert!(names.contains(core), "missing {core}");
+        }
+        for added in ["notify", "find_files"] {
+            assert_eq!(names.contains(added), !filtered, "{added}");
+        }
+        if let Some(expected) = &baseline {
+            assert_eq!(&names, expected);
+        } else {
+            names.remove("notify");
+            names.remove("find_files");
+            baseline = Some(names);
+        }
+    }
+}
+
 #[test]
 fn native_exe_stdio_undo_and_resume_after_restart() {
     let t = tempfile::tempdir().unwrap();
@@ -101,7 +198,6 @@ fn native_exe_stdio_undo_and_resume_after_restart() {
     ] {
         assert!(tools.iter().any(|t| t["name"] == n), "missing {n}");
     }
-    assert_eq!(tools.len(), if cfg!(feature = "kompas") { 48 } else { 42 });
     assert_eq!(
         tools.iter().any(|t| t["name"] == "kompas_document_info"),
         cfg!(feature = "kompas")
@@ -136,9 +232,11 @@ fn http(
     sock.set_read_timeout(Some(Duration::from_secs(4)))?;
     let text = body.map(|v| v.to_string()).unwrap_or_default();
     let method = if body.is_some() { "POST" } else { "GET" };
+    // This small read_to_string client is not a chunked HTTP decoder. Ask
+    // tiny_http for identity so framing cannot split a multibyte character.
     write!(
         sock,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nTE: identity\r\nConnection: TE, close\r\n",
         text.len()
     )?;
     if let Some(v) = token {
@@ -152,34 +250,7 @@ fn http(
 #[test]
 fn native_loopback_http_mcp_auth_and_dashboard_isolation() {
     let t = tempfile::tempdir().unwrap();
-    let s = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let d = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = s.local_addr().unwrap().port();
-    let dash = d.local_addr().unwrap().port();
-    let cfg = config(t.path(), port, dash);
-    drop((s, d));
-    let mut ch = ChildGuard(
-        Command::new(BIN)
-            .args(["--serve", "--config"])
-            .arg(&cfg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let until = Instant::now() + Duration::from_secs(12);
-    loop {
-        if http(port, "/healthz", None, None).is_ok_and(|s| s.starts_with("HTTP/1.1 200")) {
-            break;
-        }
-        assert!(
-            ch.0.try_wait().unwrap().is_none(),
-            "service exited before ready"
-        );
-        assert!(Instant::now() < until, "service failed to become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (port, dash, _child) = start_isolated_http(t.path());
     let msg = rpc(1, "tools/list", json!({}));
     assert!(
         http(port, "/mcp", None, Some(&msg))
@@ -199,37 +270,60 @@ fn native_loopback_http_mcp_auth_and_dashboard_isolation() {
     assert!(!dashboard.contains(TOKEN));
 }
 
-fn start_isolated_http(t: &Path) -> (u16, ChildGuard) {
-    let s = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let d = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = s.local_addr().unwrap().port();
-    let dash = d.local_addr().unwrap().port();
-    let cfg = config(t, port, dash);
-    drop((s, d));
-    let mut child = ChildGuard(
-        Command::new(BIN)
-            .args(["--serve", "--config"])
+fn start_isolated_http(t: &Path) -> (u16, u16, ChildGuard) {
+    // Two distinct loopback ports per child. A simultaneous test suite may
+    // claim one in the release-to-bind gap: only retry explicit bind failures.
+    let stderr = t.join("server.log");
+    let until = Instant::now() + Duration::from_secs(12);
+    let mut retries = 2;
+    loop {
+        let s = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let d = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = s.local_addr().unwrap().port();
+        let dash = d.local_addr().unwrap().port();
+        let cfg = config(t, port, dash);
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--serve", "--config"])
             .arg(cfg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let until = Instant::now() + Duration::from_secs(12);
-    loop {
-        if http(port, "/healthz", None, None).is_ok_and(|s| s.starts_with("HTTP/1.1 200")) {
-            return (port, child);
+            .stderr(fs::File::create(&stderr).unwrap())
+            .current_dir(t);
+        drop((s, d));
+        let mut child = ChildGuard(cmd.spawn().unwrap());
+        // Never send a request based on the port alone: require this child
+        // to confirm it has bound both listeners.
+        let banner = format!("MCP: http://127.0.0.1:{port}/mcp");
+        loop {
+            let status = child.0.try_wait().unwrap();
+            let log = fs::read_to_string(&stderr).unwrap();
+            if let Some(status) = status {
+                if retries > 0
+                    && (log.contains(&format!("MCP port {port} unavailable:"))
+                        || log.contains(&format!("dashboard port {dash} unavailable:")))
+                {
+                    retries -= 1;
+                    break;
+                }
+                panic!("service exited ({status}) on {port}/{dash}: {log}");
+            }
+            if log.contains(&banner)
+                && http(port, "/healthz", None, None).is_ok_and(|s| s.starts_with("HTTP/1.1 200"))
+            {
+                return (port, dash, child);
+            }
+            assert!(
+                Instant::now() < until,
+                "startup time limit on {port}/{dash}: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
-        assert!(child.0.try_wait().unwrap().is_none(), "early exit");
-        assert!(Instant::now() < until, "startup time limit");
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 #[test]
 fn legacy_sse_flushes_endpoint_and_jsonrpc_response() {
     let t = tempfile::tempdir().unwrap();
-    let (port, _child) = start_isolated_http(t.path());
+    let (port, _, _child) = start_isolated_http(t.path());
     let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     write!(sock,"GET /sse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").unwrap();
@@ -271,7 +365,7 @@ fn legacy_sse_flushes_endpoint_and_jsonrpc_response() {
 #[test]
 fn file_link_is_single_file_and_pinned_to_contents() {
     let t = tempfile::tempdir().unwrap();
-    let (port, _child) = start_isolated_http(t.path());
+    let (port, _, _child) = start_isolated_http(t.path());
     let f = t.path().join("work/data.txt");
     fs::write(&f, "release-specific content").unwrap();
     let out = http(

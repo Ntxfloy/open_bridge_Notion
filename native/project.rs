@@ -4,19 +4,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 pub const MAX: u64 = 64 * 1024 * 1024;
 pub fn hash(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|v| format!("{v:02x}"))
-        .collect()
+    digest_hex(&Sha256::digest(b))
+}
+fn digest_hex(digest: &[u8]) -> String {
+    digest.iter().map(|v| format!("{v:02x}")).collect()
 }
 pub fn random() -> Result<String> {
     let mut b = [0u8; 32];
@@ -63,16 +63,56 @@ pub fn strings(a: &V, k: &str) -> Result<Vec<String>> {
         })
         .collect()
 }
-pub fn read(p: &Path, limit: u64) -> Result<Vec<u8>> {
+fn bounded_reader(p: &Path, limit: u64) -> Result<std::io::Take<File>> {
     let m = fs::symlink_metadata(p)?;
     ensure!(
         m.is_file() && !linked(&m) && m.len() <= limit,
         "not a regular file within size limit"
     );
+    Ok(File::open(p)?.take(limit + 1))
+}
+
+pub fn read(p: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut b = Vec::new();
-    File::open(p)?.take(limit + 1).read_to_end(&mut b)?;
+    bounded_reader(p, limit)?.read_to_end(&mut b)?;
     ensure!(b.len() as u64 <= limit, "file grew beyond limit");
     Ok(b)
+}
+
+fn read_digest(p: &Path, limit: u64) -> Result<(u64, String)> {
+    read_digest_until(p, limit, None)
+}
+
+fn read_digest_until(p: &Path, limit: u64, until: Option<Instant>) -> Result<(u64, String)> {
+    let mut input = bounded_reader(p, limit)?;
+    let opened = input.get_ref().metadata()?;
+    ensure!(
+        opened.is_file() && opened.len() <= limit,
+        "not a regular file within size limit"
+    );
+    let mut block = [0; 64 * 1024];
+    let mut bytes = 0u64;
+    let mut digest = Sha256::new();
+    loop {
+        ensure!(
+            until.is_none_or(|t| Instant::now() < t),
+            "file verification took too long"
+        );
+        let n = match input.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        bytes += n as u64;
+        ensure!(bytes <= limit, "file grew beyond limit");
+        digest.update(&block[..n]);
+    }
+    ensure!(
+        until.is_none_or(|t| Instant::now() < t),
+        "file verification took too long"
+    );
+    Ok((bytes, digest_hex(&digest.finalize())))
 }
 pub fn atomic(p: &Path, b: &[u8], new: bool) -> Result<()> {
     let parent = p.parent().context("missing parent")?;
@@ -90,7 +130,7 @@ pub fn atomic(p: &Path, b: &[u8], new: bool) -> Result<()> {
     }
     Ok(())
 }
-fn linked(m: &fs::Metadata) -> bool {
+pub(super) fn linked(m: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -101,7 +141,7 @@ fn linked(m: &fs::Metadata) -> bool {
         m.file_type().is_symlink()
     }
 }
-fn component_ok(c: &str) -> bool {
+pub(super) fn component_ok(c: &str) -> bool {
     let l = c.to_ascii_lowercase();
     let stem = l.split('.').next().unwrap_or("");
     !c.is_empty()
@@ -142,6 +182,9 @@ fn within(p: &Path, root: &Path) -> bool {
     k == r || k.starts_with(&(r.trim_end_matches('/').to_owned() + "/"))
 }
 pub fn glob(pattern: &str, value: &str) -> bool {
+    glob_regex(pattern).is_ok_and(|q| q.is_match(value))
+}
+fn glob_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     let mut r = String::from("^");
     for c in pattern.chars() {
         match c {
@@ -154,7 +197,6 @@ pub fn glob(pattern: &str, value: &str) -> bool {
     regex::RegexBuilder::new(&r)
         .case_insensitive(cfg!(windows))
         .build()
-        .is_ok_and(|q| q.is_match(value))
 }
 #[derive(Clone)]
 pub struct Target {
@@ -163,6 +205,67 @@ pub struct Target {
     pub root: PathBuf,
     pub alias: String,
 }
+// Own the state lock for exactly the transaction scope, including early
+// returns. A duplicated file description can outlive this handle on Unix.
+struct StateLock(File);
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+struct ReadScope {
+    alias: String,
+    canonical: PathBuf,
+    nested_workspaces: Vec<PathBuf>,
+}
+impl ReadScope {
+    fn admits(&self, path: &Path) -> bool {
+        path.starts_with(&self.canonical)
+            && !self
+                .nested_workspaces
+                .iter()
+                .any(|nested| within(path, nested))
+    }
+
+    fn canonical_projection(&self, path: &Path) -> Result<PathBuf> {
+        // If a Windows name has another spelling (for example a short name),
+        // check the actual existing target/nearest ancestor before content is
+        // read or a directory is traversed.
+        let mut anchor = path;
+        loop {
+            match fs::canonicalize(anchor) {
+                Ok(actual) => {
+                    let suffix = path
+                        .strip_prefix(anchor)
+                        .context("outside bound read scope")?;
+                    let target = if suffix.as_os_str().is_empty() {
+                        actual
+                    } else {
+                        actual.join(suffix)
+                    };
+                    ensure!(self.admits(&target), "outside bound read scope");
+                    return Ok(target);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    anchor = anchor.parent().context("outside bound read scope")?;
+                    ensure!(
+                        anchor.starts_with(&self.canonical),
+                        "outside bound read scope"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+pub(super) struct ScopedFileVersion {
+    pub(super) path: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
+}
+
 pub struct App {
     pub cfg: V,
     pub roots: BTreeMap<String, PathBuf>,
@@ -171,6 +274,7 @@ pub struct App {
     pub state: PathBuf,
     pub mode: String,
     cfg_path: PathBuf,
+    read_scope: Option<ReadScope>,
 }
 impl App {
     pub fn load(cfg: V, cfg_path: &Path, state: &Path) -> Result<Self> {
@@ -230,22 +334,111 @@ impl App {
             state,
             mode,
             cfg_path,
+            read_scope: None,
         })
     }
     pub fn cfg_path(&self) -> &Path {
         &self.cfg_path
     }
     pub fn update_cfg(&mut self, cfg: V) -> Result<()> {
+        ensure!(self.read_scope.is_none(), "bound session is read-only");
         let next = Self::load(cfg, &self.cfg_path, &self.state)?;
-        atomic(&self.cfg_path, &serde_json::to_vec_pretty(&next.cfg)?, false)?;
+        atomic(
+            &self.cfg_path,
+            &serde_json::to_vec_pretty(&next.cfg)?,
+            false,
+        )?;
         *self = next;
         Ok(())
     }
+    pub(super) fn restrict_reads(&mut self, alias: &str, canonical: &Path) -> Result<()> {
+        ensure!(self.read_scope.is_none(), "read scope already set");
+        self.read_scope = Some(self.make_read_scope(alias, canonical)?);
+        Ok(())
+    }
+    fn make_read_scope(&self, alias: &str, canonical: &Path) -> Result<ReadScope> {
+        let workspace = self.roots.get(alias).context("unknown workspace")?;
+        ensure!(canonical.starts_with(workspace), "outside bound workspace");
+        let metadata = fs::symlink_metadata(canonical)?;
+        ensure!(
+            metadata.is_dir() && !linked(&metadata),
+            "expected a project directory"
+        );
+        ensure!(
+            fs::canonicalize(canonical)? == canonical,
+            "project identity changed"
+        );
+        let nested_workspaces = self
+            .roots
+            .values()
+            .filter(|root| within(root, workspace) && !within(workspace, root))
+            .cloned()
+            .collect();
+        let scoped = ReadScope {
+            alias: alias.to_owned(),
+            canonical: canonical.to_owned(),
+            nested_workspaces,
+        };
+        ensure!(scoped.admits(canonical), "outside bound read scope");
+        Ok(scoped)
+    }
+    pub(super) fn reads_restricted_to(&self, alias: &str, canonical: &Path) -> bool {
+        self.read_scope
+            .as_ref()
+            .is_some_and(|s| s.alias == alias && s.canonical == canonical)
+    }
     pub fn allows_write(&self) -> Result<()> {
+        ensure!(self.read_scope.is_none(), "bound session is read-only");
         ensure!(self.mode != "safe", "safe mode: operation is read-only");
         Ok(())
     }
+    fn check_component(&self, parents: &[&str], c: &str) -> Result<()> {
+        ensure!(component_ok(c), "protected or invalid path component");
+        if let Some(a) = self.cfg["extra_deny_globs"].as_array() {
+            let path = format!("{}/{}", parents.join("/"), c);
+            ensure!(
+                !a.iter()
+                    .filter_map(V::as_str)
+                    .any(|pat| glob(pat, c) || glob(pat, &path)),
+                "protected path"
+            );
+        }
+        Ok(())
+    }
+    fn check_private_path(&self, path: &Path) -> Result<()> {
+        ensure!(
+            !within(path, &self.state) && pathkey(path) != pathkey(&self.cfg_path),
+            "private bridge path"
+        );
+        Ok(())
+    }
+    fn check_canonical_policy(&self, path: &Path, root: &Path) -> Result<()> {
+        self.check_private_path(path)?;
+        let mut parts = Vec::new();
+        for component in path
+            .strip_prefix(root)
+            .context("outside bound read scope")?
+            .components()
+        {
+            let name = component
+                .as_os_str()
+                .to_str()
+                .context("protected or invalid path component")?;
+            self.check_component(&parts, name)?;
+            parts.push(name);
+        }
+        Ok(())
+    }
     pub fn resolve(&self, name: &str, write: bool) -> Result<Target> {
+        self.resolve_with_scope(name, write, self.read_scope.as_ref())
+    }
+
+    fn resolve_with_scope(
+        &self,
+        name: &str,
+        write: bool,
+        fence: Option<&ReadScope>,
+    ) -> Result<Target> {
         ensure!(
             name.len() <= 1024 && !name.chars().any(char::is_control),
             "invalid workspace path"
@@ -258,13 +451,21 @@ impl App {
         };
         let root = self.roots.get(alias).context("unknown workspace")?;
         ensure!(!rest.starts_with('/'), "use @alias/relative/path");
+        if let Some(scope) = fence {
+            ensure!(!write && alias == scope.alias, "outside bound read scope");
+            let mut candidate = root.clone();
+            for c in rest.split('/').filter(|c| !c.is_empty() && *c != ".") {
+                ensure!(component_ok(c), "protected or invalid path component");
+                candidate.push(c);
+            }
+            // Reject other subprojects before probing any requested path.
+            // Existing link/reparse and deny checks below still apply.
+            ensure!(scope.admits(&candidate), "outside bound read scope");
+        }
         let mut p = root.clone();
         let mut parts = Vec::new();
         for c in rest.split('/').filter(|c| !c.is_empty() && *c != ".") {
-            ensure!(component_ok(c), "protected or invalid path component");
-            if let Some(a) = self.cfg["extra_deny_globs"].as_array() {
-                ensure!(!a.iter().filter_map(V::as_str).any(|pat|glob(pat,c)||glob(pat,&format!("{}/{}",parts.join("/"),c))),"protected path");
-            }
+            self.check_component(&parts, c)?;
             p.push(c);
             parts.push(c);
             match fs::symlink_metadata(&p) {
@@ -273,10 +474,17 @@ impl App {
                 Err(e) => return Err(e.into()),
             }
         }
-        ensure!(
-            !within(&p, &self.state) && pathkey(&p) != pathkey(&self.cfg_path),
-            "private bridge path"
-        );
+        self.check_private_path(&p)?;
+        if let Some(scope) = fence
+            && (cfg!(windows) || !scope.nested_workspaces.is_empty())
+        {
+            // Validate both spellings and use the checked path for the actual
+            // operation. On Windows the canonical spelling can differ even
+            // when no other workspace is configured.
+            let actual = scope.canonical_projection(&p)?;
+            self.check_canonical_policy(&actual, root)?;
+            p = actual;
+        }
         if write {
             self.allows_write()?;
             ensure!(!parts.is_empty(), "cannot modify workspace root");
@@ -303,6 +511,90 @@ impl App {
             alias: alias.to_string(),
         })
     }
+    pub(super) fn owner_evidence_context(&self) -> bool {
+        self.read_scope.is_none()
+    }
+
+    /// One explicitly selected ordinary file. This is used by the local
+    /// owner evidence route, never as an override of a bound stdio fence.
+    pub(super) fn scoped_file_version(
+        &self,
+        alias: &str,
+        project: &str,
+        canonical: &Path,
+        relative: &str,
+        limit: u64,
+    ) -> Result<ScopedFileVersion> {
+        ensure!(
+            self.read_scope.is_none(),
+            "owner evidence is not a bound stdio operation"
+        );
+        let fence = self.make_read_scope(alias, canonical)?;
+        let name = format!("{project}/{relative}");
+        let target = self.resolve_with_scope(&name, false, Some(&fence))?;
+        let actual = fence.canonical_projection(&target.path)?;
+        self.check_canonical_policy(&actual, &target.root)?;
+        let names = actual
+            .strip_prefix(canonical)
+            .context("outside evidence project")?;
+        let names = names
+            .components()
+            .map(|part| {
+                part.as_os_str()
+                    .to_str()
+                    .context("non-Unicode evidence path")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let path = names.join("/");
+        ensure!(
+            !path.is_empty() && path.len() <= 512,
+            "invalid evidence file name"
+        );
+
+        let before = fs::symlink_metadata(&actual)?;
+        ensure!(
+            before.is_file() && !linked(&before),
+            "expected an ordinary evidence file"
+        );
+        let modified = before.modified()?;
+        // A byte cap and a deadline checked between reads. An OS call that is
+        // itself stalled cannot be interrupted by this deadline.
+        let (bytes, sha256) = read_digest_until(
+            &actual,
+            limit.min(MAX),
+            Some(Instant::now() + Duration::from_secs(3)),
+        )?;
+        let after = fs::symlink_metadata(&actual)?;
+        ensure!(
+            after.is_file()
+                && !linked(&after)
+                && before.len() == bytes
+                && after.len() == bytes
+                && after.modified()? == modified
+                && fence.canonical_projection(&actual)? == actual,
+            "evidence file changed during verification"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                before.dev() == after.dev() && before.ino() == after.ino(),
+                "evidence file changed during verification"
+            );
+        }
+        #[cfg(windows)]
+        ensure!(
+            before.created()? == after.created()?,
+            "evidence file changed during verification"
+        );
+
+        Ok(ScopedFileVersion {
+            path,
+            bytes,
+            sha256,
+        })
+    }
+
     pub fn walk(
         &self,
         base: &Target,
@@ -353,7 +645,7 @@ impl App {
         }
         Ok((out, partial))
     }
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<StateLock> {
         let f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -361,7 +653,7 @@ impl App {
             .truncate(false)
             .open(self.state.join("state.lock"))?;
         f.try_lock().map_err(|_| anyhow!("state busy; retry"))?;
-        Ok(f)
+        Ok(StateLock(f))
     }
     fn journal(&self) -> Result<PathBuf> {
         let p = self.state.join("history");
@@ -902,6 +1194,59 @@ fn codepath(x: &str) -> Result<String> {
     );
     Ok(name.to_owned())
 }
+const SEARCH_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+const SEARCH_ROWS_BYTES: usize = 900_000;
+
+fn first_chars(s: &str, width: usize) -> &str {
+    s.char_indices().nth(width).map_or(s, |(i, _)| &s[..i])
+}
+
+// A long minified line may put the hit thousands of characters past the old
+// preview. Return an exact slice, not an ellipsis inserted into the source.
+fn hit_excerpt(line: &str, first: usize, matched: usize, width: usize) -> (&str, usize) {
+    let len = line.chars().count();
+    if len <= width {
+        return (line, 1);
+    }
+    let margin = width.saturating_sub(matched) / 2;
+    let skip = first.saturating_sub(margin).min(len - width);
+    let at = line.char_indices().nth(skip).map_or(line.len(), |(i, _)| i);
+    (first_chars(&line[at..], width), skip + 1)
+}
+
+fn search_row<'a>(
+    path: &str,
+    number: usize,
+    hit: regex::Match<'a>,
+    line: &'a str,
+    before: &VecDeque<&'a str>,
+    after: impl Iterator<Item = &'a str>,
+    show_context: bool,
+) -> V {
+    let first = line[..hit.start()].chars().count();
+    let matched = hit.as_str().chars().count();
+    let (text, start) = hit_excerpt(line, first, matched, 800);
+    let mut row = json!({
+        "path":path, "line":number, "column":first + 1, "match_chars":matched,
+        "text":text, "text_start_column":start, "text_truncated":text.len() < line.len(),
+        "context": []
+    });
+    if show_context {
+        let (center, _) = hit_excerpt(line, first, matched, 240);
+        let context: Vec<_> = before
+            .iter()
+            .copied()
+            .map(|s| first_chars(s, 240))
+            .chain(std::iter::once(center))
+            .chain(after.map(|s| first_chars(s, 240)))
+            .collect();
+        row["context"] = json!(context);
+        row["context_start_line"] = json!(number - before.len());
+    }
+    row
+}
+
 impl App {
     fn as_file(&self, path: &str, old: bool) -> Result<(Target, Option<String>, Text)> {
         let r = self.resolve(path, true)?;
@@ -1214,6 +1559,133 @@ impl App {
         }
         Ok(out)
     }
+    fn search_code(&self, a: &V) -> Result<V> {
+        let root = self.resolve(s(a, "path", "."), false)?;
+        let limit = num(a, "max_results", 100, 1000)?;
+        let ctx = num(a, "context", 0, 10)?;
+        let compact = flag(a, "compact");
+        // Offset counts matching lines, not occurrences, source lines or bytes.
+        let offset = num(a, "offset", 0, SEARCH_INPUT_BYTES)?;
+        let q = req(a, "query")?;
+        ensure!(q.len() <= 1024, "query too long");
+        let needle = if a["regex"].as_bool().unwrap_or(true) {
+            q.to_owned()
+        } else {
+            regex::escape(q)
+        };
+        let re = regex::RegexBuilder::new(&needle)
+            .case_insensitive(
+                s(a, "case", "smart") == "insensitive"
+                    || (s(a, "case", "smart") == "smart" && !q.chars().any(char::is_uppercase)),
+            )
+            .size_limit(2 * 1024 * 1024)
+            .build()?;
+        let gl = s(a, "glob", "");
+        ensure!(gl.len() <= 255, "glob too long");
+        let (neg, g) = gl.strip_prefix('!').map_or((false, gl), |x| (true, x));
+        let pattern = (!gl.is_empty()).then(|| glob_regex(g)).transpose()?;
+        let (entries, partial) = self.walk(&root, 48, flag(a, "include_ignored"))?;
+        let mut reasons = BTreeSet::new();
+        if partial {
+            reasons.insert("walk_limit");
+        }
+        let mut scan_bytes = SEARCH_INPUT_BYTES;
+        let mut page_bytes = SEARCH_ROWS_BYTES;
+        let mut skipped_non_text = 0;
+        let mut rows = Vec::new();
+        let mut next = None;
+        let mut to_skip = offset;
+        'files: for (t, dir) in entries {
+            // Keep the original max_results=0 no-op: no file contents, no
+            // zero-progress continuation that could keep a client looping.
+            if limit == 0 {
+                reasons.insert("max_results");
+                break;
+            }
+            if dir {
+                continue;
+            }
+            if let Some(glob) = &pattern {
+                let name = t.path.file_name().unwrap_or_default().to_string_lossy();
+                let candidate = if g.contains('/') {
+                    t.label.split_once('/').map_or(t.label.as_str(), |x| x.1)
+                } else {
+                    &name
+                };
+                if glob.is_match(candidate) == neg {
+                    continue;
+                }
+            }
+            let Ok(m) = fs::symlink_metadata(&t.path) else {
+                reasons.insert("unavailable_file");
+                continue;
+            };
+            let size = m.len();
+            if size > SEARCH_FILE_BYTES {
+                reasons.insert("file_too_large");
+                continue;
+            }
+            if size > scan_bytes {
+                reasons.insert("scan_budget");
+                break;
+            }
+            scan_bytes -= size;
+            let Ok(b) = read(&t.path, size) else {
+                reasons.insert("unavailable_file");
+                continue;
+            };
+            let Ok(d) = Text::decode(&b) else {
+                skipped_non_text += 1;
+                continue;
+            };
+            // Keep at most ten preceding lines instead of building a Vec of every
+            // line in a potentially large generated file.
+            let mut before = VecDeque::with_capacity(ctx);
+            let mut lines = d.body.lines().enumerate();
+            while let Some((i, line)) = lines.next() {
+                if let Some(hit) = re.find(line) {
+                    if to_skip > 0 {
+                        to_skip -= 1;
+                    } else {
+                        // Only offer a next page once another matching line exists.
+                        if rows.len() == limit {
+                            next = Some(offset + rows.len());
+                            reasons.insert("max_results");
+                            break 'files;
+                        }
+                        let row = search_row(
+                            &t.label,
+                            i + 1,
+                            hit,
+                            line,
+                            &before,
+                            lines.clone().take(ctx).map(|(_, l)| l),
+                            !compact || ctx > 0,
+                        );
+                        let cost = serde_json::to_vec(&row)?.len() + 1;
+                        if cost > page_bytes {
+                            ensure!(!rows.is_empty(), "search row exceeds response budget");
+                            next = Some(offset + rows.len());
+                            reasons.insert("response_budget");
+                            break 'files;
+                        }
+                        page_bytes -= cost;
+                        rows.push(row);
+                    }
+                }
+                if ctx > 0 {
+                    if before.len() == ctx {
+                        before.pop_front();
+                    }
+                    before.push_back(line);
+                }
+            }
+        }
+        Ok(json!({
+            "items":rows, "partial":!reasons.is_empty(), "partial_reasons":reasons,
+            "next_offset":next, "skipped_non_text":skipped_non_text
+        }))
+    }
     pub fn files(&self, tool: &str, a: &V) -> Result<V> {
         match tool {
             "get_file_info" => {
@@ -1282,7 +1754,8 @@ impl App {
                 }
                 Ok(json!(out))
             }
-            "list_directory" | "find_files" | "search_code" => {
+            "search_code" => self.search_code(a),
+            "list_directory" | "find_files" => {
                 let r = self.resolve(s(a, "path", "."), false)?;
                 let depth = if tool == "list_directory" {
                     num(a, "depth", 1, 8)?
@@ -1305,25 +1778,8 @@ impl App {
                     1000,
                 )?;
                 let mut rows = Vec::new();
-                let mut budget = 16 * 1024 * 1024u64;
-                let q = s(a, "query", "");
-                ensure!(q.len() <= 1024, "query too long");
                 let pattern = s(a, "pattern", "");
-                let gl = s(a, "glob", "");
-                ensure!(pattern.len() <= 255 && gl.len() <= 255, "glob too long");
-                let needle = if a["regex"].as_bool().unwrap_or(true) {
-                    q.to_owned()
-                } else {
-                    regex::escape(q)
-                };
-                let re = regex::RegexBuilder::new(&needle)
-                    .case_insensitive(
-                        s(a, "case", "smart") == "insensitive"
-                            || (s(a, "case", "smart") == "smart"
-                                && !q.chars().any(char::is_uppercase)),
-                    )
-                    .size_limit(2 * 1024 * 1024)
-                    .build()?;
+                ensure!(pattern.len() <= 255, "glob too long");
                 let mut candidates = entries;
                 if tool == "find_files" && s(a, "sort", "path") == "modified" {
                     candidates.sort_by_key(|(t, _)| {
@@ -1343,57 +1799,13 @@ impl App {
                     if dir {
                         continue;
                     }
-                    if tool == "find_files" {
-                        if pattern.is_empty()
-                            || glob(pattern, &leaf)
-                            || glob(pattern, &t.label)
-                            || (!pattern.contains(['*', '?'])
-                                && leaf.to_lowercase().contains(&pattern.to_lowercase()))
-                        {
-                            rows.push(json!(t.label));
-                        }
-                        continue;
-                    }
-                    if !gl.is_empty() {
-                        let (neg, g) = if let Some(z) = gl.strip_prefix('!') {
-                            (true, z)
-                        } else {
-                            (false, gl)
-                        };
-                        if glob(
-                            g,
-                            if g.contains('/') {
-                                t.label.split_once('/').map_or(t.label.as_str(), |x| x.1)
-                            } else {
-                                &leaf
-                            },
-                        ) == neg
-                        {
-                            continue;
-                        }
-                    }
-                    let size = fs::metadata(&t.path)?.len();
-                    if size > 1024 * 1024 {
-                        partial = true;
-                        continue;
-                    }
-                    if size > budget {
-                        partial = true;
-                        break;
-                    }
-                    budget -= size;
-                    let Ok(b) = read(&t.path, size) else { continue };
-                    let Ok(d) = Text::decode(&b) else { continue };
-                    let ctx = num(a, "context", 0, 10)?;
-                    let ls = d.body.lines().collect::<Vec<_>>();
-                    for (i, l) in ls.iter().enumerate() {
-                        if re.is_match(l) {
-                            rows.push(json!({"path":t.label,"line":i+1,"text":l.chars().take(800).collect::<String>(),"context":ls[i.saturating_sub(ctx)..(i+ctx+1).min(ls.len())].iter().map(|x|x.chars().take(240).collect::<String>()).collect::<Vec<_>>()}));
-                            if rows.len() >= lim {
-                                partial = true;
-                                break;
-                            }
-                        }
+                    if pattern.is_empty()
+                        || glob(pattern, &leaf)
+                        || glob(pattern, &t.label)
+                        || (!pattern.contains(['*', '?'])
+                            && leaf.to_lowercase().contains(&pattern.to_lowercase()))
+                    {
+                        rows.push(json!(t.label));
                     }
                 }
                 Ok(json!({"items":rows,"partial":partial}))
@@ -1613,6 +2025,38 @@ impl App {
     }
 }
 
+const CHECKPOINT_BYTES: u64 = 256 * 1024;
+const CHECKPOINT_READ_BUDGET: u64 = 192 * 1024 * 1024;
+
+// Keep only hashes, scoped to this request. A project with ten checks against the
+// same source should not exhaust its verification budget reading it ten times.
+type CheckedFiles = BTreeMap<String, V>;
+
+// Derive recommendations from the observed state, never from a saved command or
+// free-form note. The numeric priority picks a single actionable row per page.
+fn resume_action(row: &V, issues: &[V]) -> (&'static str, &'static str, u8) {
+    let stale = |i: &V| i["reason"] == "changed" || i["reason"] == "missing";
+    if issues.iter().any(|i| i["role"] == "source" && stale(i)) {
+        return ("stale", "refresh_sources", 1);
+    }
+    if issues.iter().any(stale) {
+        return ("stale", "refresh_evidence", 1);
+    }
+    if issues.iter().any(|i| i["reason"] == "unavailable") {
+        return ("unverified", "inspect_unavailable", 2);
+    }
+    if !issues.is_empty() {
+        return ("unverified", "resume_item_separately", 2);
+    }
+    match s(&row["check"], "outcome", "") {
+        "failed" => ("failed", "review_failure", 0),
+        "reviewed" => ("reviewed", "none", 4),
+        "recorded_pass" => ("recorded_pass", "none", 4),
+        _ if row["check"]["kind"] == "visual" => ("unverified", "review_visual", 3),
+        _ => ("unverified", "verify", 3),
+    }
+}
+
 impl App {
     fn proj(&self, a: &V) -> Result<Target> {
         let p = self.resolve(s(a, "project", "."), false)?;
@@ -1644,11 +2088,22 @@ impl App {
         budget: &mut u64,
     ) -> Result<V> {
         let r = self.scoped(p, name, reference)?;
-        let b = read(&r.path, MAX.min(*budget))?;
-        *budget -= b.len() as u64;
-        let mut row = json!({"path":r.label,"root":hash(pathkey(&r.root).as_bytes()),"sha256":hash(&b),"bytes":b.len()});
-        if image {
-            let reader = || image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format();
+        Self::target_fingerprint(&r, image, budget)
+    }
+    fn target_fingerprint(r: &Target, image: bool, budget: &mut u64) -> Result<V> {
+        let limit = MAX.min(*budget);
+        // Checkpoint verification only needs the digest and byte count. Hold
+        // full bytes solely when recording evidence that needs image decoding.
+        let image_bytes = image.then(|| read(&r.path, limit)).transpose()?;
+        let (bytes, sha256) = match &image_bytes {
+            Some(data) => (data.len() as u64, hash(data)),
+            None => read_digest(&r.path, limit)?,
+        };
+        *budget -= bytes;
+        let mut row = json!({"path":r.label,"root":hash(pathkey(&r.root).as_bytes()),"sha256":sha256,"bytes":bytes});
+        if let Some(chunks) = &image_bytes {
+            let reader =
+                || image::ImageReader::new(std::io::Cursor::new(chunks)).with_guessed_format();
             let (w, h) = reader()?.into_dimensions()?;
             ensure!(
                 w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 32_000_000,
@@ -1676,6 +2131,65 @@ impl App {
             .join("checkpoints")
             .join(hash(pathkey(&p.path).as_bytes()))
     }
+    fn cp_decode(f: &Path) -> Result<V> {
+        let row: V = serde_json::from_slice(&read(f, CHECKPOINT_BYTES)?)?;
+        let name = req(&row, "item")?;
+        let valid_fp = |r: &V| {
+            !s(r, "path", "").is_empty()
+                && s(r, "root", "").len() == 64
+                && s(r, "sha256", "").len() == 64
+                && r["bytes"].as_u64().is_some_and(|n| n <= MAX)
+        };
+        // A missing source list or a partly written check is not a successful check.
+        // Validate the native-v1 shape before trusting or exposing its outcome.
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 128
+                && f.file_stem().and_then(|x| x.to_str()) == Some(hash(name.as_bytes()).as_str())
+                && row["revision"]
+                    .as_u64()
+                    .is_some_and(|v| v > 0 && v < u64::MAX)
+                && row["updated_ms"].is_u64()
+                && row["goal"].is_string()
+                && row["next_step"].is_string()
+                && row["sources"]
+                    .as_array()
+                    .is_some_and(|a| (1..=12).contains(&a.len()) && a.iter().all(valid_fp))
+                && row.get("check").is_some(),
+            "invalid checkpoint metadata"
+        );
+        let check = &row["check"];
+        if !check.is_null() {
+            let arts = check["artifacts"]
+                .as_object()
+                .context("missing check artifacts")?;
+            let ok = match s(check, "kind", "") {
+                "test" => {
+                    let exit = check["reported_exit_code"]
+                        .as_i64()
+                        .context("missing test exit code")?;
+                    arts.len() == 2
+                        && arts.contains_key("log")
+                        && arts.contains_key("diff")
+                        && check["outcome"] == if exit == 0 { "recorded_pass" } else { "failed" }
+                }
+                "visual" => {
+                    !arts.is_empty()
+                        && arts
+                            .keys()
+                            .all(|role| matches!(role.as_str(), "before" | "after"))
+                        && (check["outcome"] == "unverified"
+                            || (check["outcome"] == "reviewed" && arts.len() == 2))
+                }
+                _ => false,
+            };
+            ensure!(
+                ok && arts.values().all(valid_fp),
+                "invalid checkpoint evidence"
+            );
+        }
+        Ok(row)
+    }
     fn cp_read(&self, p: &Target, item: &str) -> Result<Option<V>> {
         let f = self
             .cp_dir(p)
@@ -1683,20 +2197,56 @@ impl App {
         if !f.is_file() {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_slice(&read(&f, 256 * 1024)?)?))
+        Ok(Some(Self::cp_decode(&f)?))
+    }
+    fn cp_page_row(&self, p: &Target, item: &str, revision: u64, updated: u64) -> Result<V> {
+        const RETRY: &str = "checkpoint changed while listing; retry resume_work";
+        let row = self.cp_read(p, item)?.context(RETRY)?;
+        ensure!(
+            row["revision"] == revision && row["updated_ms"] == updated,
+            RETRY
+        );
+        Ok(row)
     }
     fn cp_put(&self, p: &Target, item: &str, v: &V) -> Result<()> {
         fs::create_dir_all(self.cp_dir(p))?;
         let f = self
             .cp_dir(p)
             .join(format!("{}.json", hash(item.as_bytes())));
-        atomic(&f, &serde_json::to_vec(v)?, !f.exists())
+        let bytes = serde_json::to_vec(v)?;
+        ensure!(
+            bytes.len() as u64 <= CHECKPOINT_BYTES,
+            "checkpoint too large"
+        );
+        atomic(&f, &bytes, !f.exists())
     }
-    fn evidence_issues(&self, p: &Target, v: &V, budget: &mut u64) -> Vec<V> {
+    fn evidence_issues(
+        &self,
+        p: &Target,
+        v: &V,
+        budget: &mut u64,
+        checked: &mut CheckedFiles,
+    ) -> Vec<V> {
         let mut out = vec![];
         let mut check = |role: &str, r: &V| {
             let path = s(r, "path", "");
-            let result = self.fingerprint(p, path, role == "before", false, budget);
+            let mut over_budget = false;
+            let result = self.scoped(p, path, role == "before").and_then(|target| {
+                // Always resolve each role before consulting the request's cache.
+                if let Some(fp) = checked.get(&target.label) {
+                    return Ok(fp.clone());
+                }
+                if *budget < MAX {
+                    let m = fs::symlink_metadata(&target.path)?;
+                    if m.is_file() && m.len() <= MAX && m.len() > *budget {
+                        over_budget = true;
+                        bail!("verification budget reached");
+                    }
+                }
+                let fp = Self::target_fingerprint(&target, false, budget)?;
+                checked.insert(target.label, fp.clone());
+                Ok(fp)
+            });
             let err = match result {
                 Ok(now) if now["sha256"] == r["sha256"] && now["root"] == r["root"] => None,
                 Ok(_) => Some("changed"),
@@ -1706,6 +2256,7 @@ impl App {
                 {
                     Some("missing")
                 }
+                Err(_) if over_budget => Some("budget_exceeded"),
                 Err(_) => Some("unavailable"),
             };
             if let Some(reason) = err {
@@ -1724,66 +2275,119 @@ impl App {
         }
         out
     }
+    fn resume(&self, p: &Target, item: &str, a: &V, budget: &mut u64) -> Result<V> {
+        let query = s(a, "query", "").trim();
+        ensure!(
+            query.len() <= 128 && !query.chars().any(char::is_control),
+            "invalid query"
+        );
+        ensure!(
+            item.is_empty() || query.is_empty(),
+            "use either item or query, not both"
+        );
+        let query = query.to_lowercase();
+        let compact = flag(a, "compact");
+        let limit = num(a, "limit", 6, 12)?.max(1);
+        let offset = num(a, "offset", 0, 1_000_000)?;
+        let offset = if item.is_empty() { offset } else { 0 };
+        let mut selected = Vec::with_capacity(limit);
+        let mut total = 0;
+        let mut skipped = 0;
+        if !item.is_empty() {
+            selected.push(self.cp_read(p, item)?.context("unknown checkpoint")?);
+            total = 1;
+        } else if self.cp_dir(p).is_dir() {
+            // Keep at most 2048 small sort keys, not 2048 complete evidence
+            // records. Only the selected page retains full rows for verification.
+            let mut index = Vec::new();
+            for (i, entry) in fs::read_dir(self.cp_dir(p))?.enumerate() {
+                ensure!(i < 2048, "checkpoint index limit");
+                let f = entry?.path();
+                if f.extension().is_none_or(|x| x != "json") {
+                    continue;
+                }
+                let Ok(v) = Self::cp_decode(&f) else {
+                    // Still return the other checkpoints, without exposing state paths.
+                    skipped += 1;
+                    continue;
+                };
+                let name = req(&v, "item")?;
+                if query.is_empty() || name.to_lowercase().contains(&query) {
+                    index.push((
+                        std::cmp::Reverse(v["updated_ms"].as_u64().context("missing update time")?),
+                        name.to_owned(),
+                        v["revision"].as_u64().context("missing revision")?,
+                    ));
+                }
+            }
+            // Multiple checkpoints can share a millisecond. Break ties by name.
+            index.sort_unstable();
+            total = index.len();
+            for (std::cmp::Reverse(updated), name, rev) in
+                index.into_iter().skip(offset).take(limit)
+            {
+                selected.push(self.cp_page_row(p, &name, rev, updated)?);
+            }
+        }
+        let mut out = Vec::with_capacity(limit);
+        let mut checked = CheckedFiles::default();
+        let mut summary = BTreeMap::from([
+            ("failed", 0),
+            ("stale", 0),
+            ("unverified", 0),
+            ("reviewed", 0),
+            ("recorded_pass", 0),
+        ]);
+        let mut next = None;
+        let mut priority = 4;
+        for mut v in selected {
+            let issues = self.evidence_issues(p, &v, budget, &mut checked);
+            let (status, action, rank) = resume_action(&v, &issues);
+            *summary.entry(status).or_default() += 1;
+            if rank < priority {
+                next = Some(v["item"].clone());
+                priority = rank;
+            }
+            if compact {
+                let paths: Vec<_> = v["sources"]
+                    .as_array()
+                    .context("missing sources")?
+                    .iter()
+                    .map(|r| &r["path"])
+                    .collect();
+                v = json!({
+                    "item": v["item"], "revision": v["revision"], "updated_ms": v["updated_ms"],
+                    "goal": v["goal"], "next_step": v["next_step"], "source_paths": paths,
+                });
+            } else if let Some(m) = v.as_object_mut()
+                && let Some(c) = m.remove("check")
+                && !c.is_null()
+            {
+                m.insert("last_check".into(), c);
+            }
+            v["status"] = json!(status);
+            v["issues"] = json!(issues);
+            v["next_action"] = json!(action);
+            out.push(v);
+        }
+        let end = offset + out.len();
+        Ok(json!({
+            "project": p.label, "reference_workspaces": self.ro,
+            "total": total, "items": out, "skipped_records": skipped,
+            "page_summary": summary, "next_item_on_page": next,
+            "next_offset": (end < total).then_some(end),
+        }))
+    }
     pub fn handoff(&self, tool: &str, a: &V) -> Result<V> {
         let p = self.proj(a)?;
-        let mut budget = 192 * 1024 * 1024u64;
+        let mut budget = CHECKPOINT_READ_BUDGET;
         let item = s(a, "item", "").trim();
         ensure!(
             item.len() <= 128 && !item.chars().any(char::is_control),
             "invalid item"
         );
         if tool == "resume_work" {
-            let limit = num(a, "limit", 6, 12)?.max(1);
-            let offset = num(a, "offset", 0, 1_000_000)?;
-            let mut all = vec![];
-            if !item.is_empty() {
-                all.push(self.cp_read(&p, item)?.context("unknown checkpoint")?);
-            } else if self.cp_dir(&p).is_dir() {
-                for e in fs::read_dir(self.cp_dir(&p))?.take(2049) {
-                    ensure!(all.len() < 2048, "checkpoint index limit");
-                    let f = e?.path();
-                    if f.extension().is_some_and(|x| x == "json") {
-                        all.push(serde_json::from_slice(&read(&f, 256 * 1024)?)?);
-                    }
-                }
-                all.sort_by_key(|v| std::cmp::Reverse(v["updated_ms"].as_u64().unwrap_or(0)));
-            }
-            let total = all.len();
-            let mut out = vec![];
-            for mut v in all
-                .into_iter()
-                .skip(if item.is_empty() { offset } else { 0 })
-                .take(limit)
-            {
-                let issues = self.evidence_issues(&p, &v, &mut budget);
-                let status = if issues
-                    .iter()
-                    .any(|i| i["reason"] == "changed" || i["reason"] == "missing")
-                {
-                    "stale"
-                } else if !issues.is_empty() {
-                    "unverified"
-                } else {
-                    v["check"]["outcome"].as_str().unwrap_or("unverified")
-                };
-                let status = status.to_string();
-                v["status"] = json!(status);
-                v["issues"] = json!(issues);
-                if let Some(m) = v.as_object_mut()
-                    && let Some(c) = m.remove("check")
-                    && !c.is_null()
-                {
-                    m.insert("last_check".into(), c);
-                }
-                out.push(v);
-            }
-            let next = out
-                .iter()
-                .find(|v| v["status"] != "reviewed" && v["status"] != "recorded_pass")
-                .map(|v| v["item"].clone());
-            return Ok(
-                json!({"project":p.label,"reference_workspaces":self.ro,"total":total,"items":out,"next_item_on_page":next,"next_offset":if offset+out.len()<total{Some(offset+out.len())}else{None}}),
-            );
+            return self.resume(&p, item, a, &mut budget);
         }
         self.allows_write()?;
         ensure!(!item.is_empty(), "item required");
@@ -1828,7 +2432,8 @@ impl App {
             let mut v = prior.context("unknown checkpoint")?;
             v["check"] = V::Null;
             ensure!(
-                self.evidence_issues(&p, &v, &mut budget).is_empty(),
+                self.evidence_issues(&p, &v, &mut budget, &mut CheckedFiles::default())
+                    .is_empty(),
                 "source changed; save a new checkpoint first"
             );
             let mut arts = serde_json::Map::new();
@@ -1899,7 +2504,11 @@ impl App {
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        const MAX_OFFSET_CHARS: usize = 16_000_000;
+        let off = num(a, "offset_chars", 0, MAX_OFFSET_CHARS as u64)?;
+        let lim = num(a, "max_chars", 60000, 300_000)?;
         let mut txt = String::new();
+        let mut pdf_pages = Vec::new();
         match ext.as_str() {
             "pdf" => {
                 let doc = lopdf::Document::load_mem(&data)?;
@@ -1922,9 +2531,21 @@ impl App {
                         ensure!(nums.len() <= 200, "page selection too large");
                     }
                 }
+                // Capture boundaries during extraction. Actual text may contain
+                // "[page N]" itself, and an excerpt can split a marker in half.
+                let mut cursor = 0;
                 for p in nums {
-                    txt.push_str(&format!("\n[page {p}]\n"));
-                    txt.push_str(&doc.extract_text(&[p])?);
+                    let marker = format!("\n[page {p}]\n");
+                    let body = doc.extract_text(&[p])?;
+                    let start = cursor;
+                    let content = start + marker.chars().count();
+                    cursor = content + body.chars().count();
+                    pdf_pages.push(json!({
+                        "page":p, "start_chars":start, "text_start_chars":content,
+                        "end_chars":cursor, "has_extractable_text":!body.trim().is_empty()
+                    }));
+                    txt.push_str(&marker);
+                    txt.push_str(&body);
                     ensure!(txt.len() <= 16 * 1024 * 1024, "extracted text too large");
                 }
             }
@@ -2042,12 +2663,31 @@ impl App {
             }
             _ => txt = Text::decode(&data)?.body,
         }
-        let off = num(a, "offset_chars", 0, 16_000_000)?;
-        let lim = num(a, "max_chars", 60000, 300_000)?;
-        let page: String = txt.chars().skip(off).take(lim).collect();
-        Ok(
-            json!({"path":r.label,"text":page,"total_chars":txt.chars().count(),"version":hash(&data)}),
-        )
+        let total = txt.chars().count();
+        let start = off.min(total);
+        let page: String = txt.chars().skip(start).take(lim).collect();
+        let returned = page.chars().count();
+        let end = start + returned;
+        let more = end < total;
+        // Never offer a cursor that repeats this window or exceeds the existing
+        // offset limit. A null cursor can also mean "choose a smaller selection".
+        let next = (more && returned > 0 && end <= MAX_OFFSET_CHARS).then_some(end);
+        let mut result = json!({
+            "path":r.label, "text":page, "total_chars":total, "version":hash(&data),
+            "offset_chars":start, "returned_chars":returned,
+            "truncated":more, "next_offset_chars":next,
+        });
+        if more && next.is_none() {
+            result["continuation_blocked"] = json!(if returned == 0 {
+                "max_chars_zero"
+            } else {
+                "offset_limit"
+            });
+        }
+        if ext == "pdf" {
+            result["pdf_pages"] = V::Array(pdf_pages);
+        }
+        Ok(result)
     }
 }
 
@@ -2062,6 +2702,100 @@ mod project_tests {
         fs::create_dir(&r).unwrap();
         let a=App::load(json!({"workspaces":{"work":p,"ref":r},"default_workspace":"work","readonly_workspaces":["ref"],"mode":"developer"}),&temp.path().join("cfg.json"),&temp.path().join("state")).unwrap();
         (temp, a)
+    }
+    #[test]
+    fn evidence_fingerprint_does_not_read_past_an_expired_clock_budget() {
+        let (_temp, app) = setup();
+        let file = app.roots["work"].join("fixture.txt");
+        fs::write(&file, "fixture").unwrap();
+        assert!(read_digest_until(&file, 128, Some(Instant::now())).is_err());
+        assert_eq!(
+            read_digest_until(&file, 128, Some(Instant::now() + Duration::from_secs(3)))
+                .unwrap()
+                .0,
+            7
+        );
+    }
+
+    #[test]
+    fn bound_canonical_path_uses_private_and_project_deny_rules() {
+        let t = tempfile::tempdir().unwrap();
+        let workspace = t.path().join("work");
+        fs::create_dir_all(workspace.join("reports")).unwrap();
+        fs::create_dir(workspace.join("separate")).unwrap();
+        let profile = workspace.join("local-profile.json");
+        fs::write(&profile, "{}").unwrap();
+        let private = workspace.join("internal-store");
+        let mut app = App::load(
+            json!({
+                "workspaces":{"work":workspace,"another":workspace.join("separate")},
+                "extra_deny_globs":["reports/private*"],"default_workspace":"work",
+            }),
+            &profile,
+            &private,
+        )
+        .unwrap();
+        let root = app.roots["work"].clone();
+        fs::write(root.join("reports/visible.txt"), "readable fixture").unwrap();
+        fs::write(root.join("reports/private.txt"), "fixture").unwrap();
+        app.restrict_reads("work", &root).unwrap();
+        let scope = app.read_scope.as_ref().unwrap();
+        let actual = scope
+            .canonical_projection(&root.join("reports/./visible.txt"))
+            .unwrap();
+        assert_eq!(actual, root.join("reports/visible.txt"));
+        assert!(app.check_canonical_policy(&actual, &root).is_ok());
+        let shown = app.resolve("@work/reports/visible.txt", false).unwrap();
+        assert_eq!(shown.path, actual);
+        let absent = app
+            .resolve("@work/reports/not-yet-created.txt", false)
+            .unwrap();
+        assert_eq!(absent.path, root.join("reports/not-yet-created.txt"));
+        for path in [
+            root.join("reports/private.txt"),
+            root.join("local-profile.json"),
+            root.join("internal-store/record.json"),
+            root.join("reports/private-not-created.txt"),
+        ] {
+            let actual = scope.canonical_projection(&path).unwrap();
+            assert!(app.check_canonical_policy(&actual, &root).is_err());
+        }
+    }
+
+    #[test]
+    fn streamed_evidence_preserves_hashes_counts_and_limits() {
+        let (_temp, w) = setup();
+        let target = w.resolve("source.bin", false).unwrap();
+        for size in [0, 1, 63, 64, 65, 65_535, 65_536, 65_537, 131_589] {
+            let input: Vec<u8> = (0..=255).cycle().take(size).collect();
+            fs::write(&target.path, &input).unwrap();
+            let mut budget = size as u64;
+            let info = App::target_fingerprint(&target, false, &mut budget).unwrap();
+            assert_eq!(info["sha256"], hash(&input), "size {size}");
+            assert_eq!(info["bytes"], size, "size {size}");
+            assert_eq!(budget, 0);
+            if size > 0 {
+                let mut short = size as u64 - 1;
+                assert!(App::target_fingerprint(&target, false, &mut short).is_err());
+                assert_eq!(short, size as u64 - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn state_lock_ends_with_the_transaction_not_the_last_descriptor() {
+        let (_temp, w) = setup();
+        let held = w.lock().unwrap();
+        let copy = held.0.try_clone().unwrap();
+        assert!(w.lock().is_err(), "another transaction must not acquire it");
+        drop(held);
+        let acquired = w
+            .lock()
+            .expect("a descriptor copy must not prolong the lock");
+        drop(copy);
+        assert!(w.lock().is_err(), "the new transaction is still exclusive");
+        drop(acquired);
+        assert!(w.lock().is_ok());
     }
     #[test]
     fn entry_paths_and_refs() {
@@ -2200,6 +2934,133 @@ mod project_tests {
                 &json!({"item":"x","goal":"dup","next_step":"n","files":["s"]})
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn resume_sorts_ties_and_limits_before_fingerprinting() {
+        let (_t, w) = setup();
+        let p = w.proj(&json!({})).unwrap();
+        for item in ["Beta", "Alpha", "Delta"] {
+            fs::write(p.path.join(item), "data").unwrap();
+            w.handoff(
+                "save_checkpoint",
+                &json!({
+                    "item":item,"goal":"same update time","next_step":"check","files":[item]
+                }),
+            )
+            .unwrap();
+            let mut row = w.cp_read(&p, item).unwrap().unwrap();
+            row["updated_ms"] = json!(7);
+            w.cp_put(&p, item, &row).unwrap();
+        }
+        let mut budget = 4;
+        let page = w
+            .resume(&p, "", &json!({"offset":1, "limit":2}), &mut budget)
+            .unwrap();
+        assert_eq!(page["items"][0]["item"], "Beta");
+        assert_eq!(page["items"][0]["issues"], json!([]));
+        assert_eq!(page["items"][1]["item"], "Delta");
+        assert_eq!(page["items"][1]["issues"][0]["reason"], "budget_exceeded");
+        assert_eq!(page["items"][1]["next_action"], "resume_item_separately");
+        assert_eq!(page["next_item_on_page"], "Delta");
+        assert_eq!(page["page_summary"]["unverified"], 2);
+        assert!(page["next_offset"].is_null());
+        let exact = w.handoff("resume_work", &json!({"item":"Delta"})).unwrap();
+        assert_eq!(exact["items"][0]["next_action"], "verify");
+        assert_eq!(exact["items"][0]["issues"], json!([]));
+    }
+    #[test]
+    fn resume_does_not_mix_an_indexed_revision_with_a_newer_row() {
+        let (_temp, w) = setup();
+        let p = w.proj(&json!({})).unwrap();
+        fs::write(p.path.join("src"), "data").unwrap();
+        let mut args = json!({"item":"a","goal":"first","next_step":"inspect","files":["src"]});
+        w.handoff("save_checkpoint", &args).unwrap();
+        let prior = w.cp_read(&p, "a").unwrap().unwrap();
+        let old_time = prior["updated_ms"].as_u64().unwrap();
+        args["goal"] = json!("second");
+        args["expected_revision"] = json!(1);
+        w.handoff("save_checkpoint", &args).unwrap();
+        let stale = w.cp_page_row(&p, "a", 1, old_time).unwrap_err();
+        assert!(stale.to_string().contains("retry resume_work"));
+        let refreshed = w.handoff("resume_work", &json!({})).unwrap();
+        assert_eq!(refreshed["items"][0]["goal"], "second");
+        assert_eq!(refreshed["items"][0]["revision"], 2);
+    }
+    #[test]
+    fn resume_bounds_index_work_even_when_filter_matches_nothing() {
+        let (_temp, w) = setup();
+        let p = w.proj(&json!({})).unwrap();
+        let dir = w.cp_dir(&p);
+        fs::create_dir_all(&dir).unwrap();
+        for n in 0..=2048 {
+            fs::write(dir.join(format!("pending-{n}.tmp")), []).unwrap();
+        }
+        let err = w
+            .handoff("resume_work", &json!({"query":"none"}))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "checkpoint index limit");
+    }
+    #[test]
+    fn resume_shared_source_costs_once_per_request_not_forever() {
+        let (_t, w) = setup();
+        let p = w.proj(&json!({})).unwrap();
+        fs::write(p.path.join("same"), "data").unwrap();
+        for item in ["check A", "check B"] {
+            w.handoff(
+                "save_checkpoint",
+                &json!({
+                    "item":item,"goal":"two checks","next_step":"check","files":["same"]
+                }),
+            )
+            .unwrap();
+        }
+        let mut budget = 4;
+        let page = w.resume(&p, "", &json!({}), &mut budget).unwrap();
+        assert_eq!(budget, 0);
+        assert!(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["issues"] == json!([]))
+        );
+        fs::write(p.path.join("same"), "edit").unwrap();
+        let changed = w.handoff("resume_work", &json!({"compact":true})).unwrap();
+        assert_eq!(changed["page_summary"]["stale"], 2);
+    }
+    #[test]
+    fn resume_reports_skipped_records_without_losing_valid_siblings() {
+        let (_t, w) = setup();
+        let p = w.proj(&json!({})).unwrap();
+        fs::write(p.path.join("src"), "data").unwrap();
+        for item in ["good", "broken", "incomplete"] {
+            w.handoff(
+                "save_checkpoint",
+                &json!({
+                    "item":item,"goal":"check","next_step":"review","files":["src"]
+                }),
+            )
+            .unwrap();
+        }
+        fs::write(w.cp_dir(&p).join(format!("{}.json", hash(b"broken"))), b"{").unwrap();
+        fs::write(
+            w.cp_dir(&p).join(format!("{}.json", hash(b"oversized"))),
+            vec![b' '; CHECKPOINT_BYTES as usize + 1],
+        )
+        .unwrap();
+        let mut row = w.cp_read(&p, "incomplete").unwrap().unwrap();
+        row["check"] = json!({"kind":"test","outcome":"recorded_pass","artifacts":{}});
+        w.cp_put(&p, "incomplete", &row).unwrap();
+        let page = w.handoff("resume_work", &json!({})).unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["item"], "good");
+        assert_eq!(page["skipped_records"], 3);
+        assert_eq!(page["page_summary"]["recorded_pass"], 0);
+        assert!(w.handoff("resume_work", &json!({"item":"broken"})).is_err());
+        assert!(
+            w.handoff("resume_work", &json!({"item":"incomplete"}))
+                .is_err()
         );
     }
     #[test]

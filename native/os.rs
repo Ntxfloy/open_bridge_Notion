@@ -121,6 +121,7 @@ pub fn capture(mut cmd: Command, secs: u64, cap: usize) -> Result<(i32, String, 
         }
         thread::sleep(Duration::from_millis(15))
     };
+    #[cfg(windows)]
     drop(g);
     let (o, t1) = out.join().map_err(|_| anyhow!("stdout reader failed"))??;
     let (e, t2) = err.join().map_err(|_| anyhow!("stderr reader failed"))??;
@@ -730,7 +731,9 @@ impl Tasks {
         };
         if name == "run_command" {
             let (rc, o, e, tr) = capture(cmd, secs, num(a, "max_output_chars", 30000, 100000)?)?;
-            return Ok(json!({"command":disp_name,"exit_code":rc,"stdout":o,"stderr":e,"truncated":tr}));
+            return Ok(
+                json!({"command":disp_name,"exit_code":rc,"stdout":o,"stderr":e,"truncated":tr}),
+            );
         }
         ensure!(name == "start_process", "unknown process operation");
         self.table
@@ -908,7 +911,11 @@ pub fn screenshot(monitor: usize, max_width: usize) -> Result<Vec<u8>> {
 pub enum TunnelPlan {
     Off,
     External,
-    Vps { host: String, remote: usize, key: String },
+    Vps {
+        host: String,
+        remote: usize,
+        key: String,
+    },
 }
 pub fn prepare_tunnel(cfg: &V) -> Result<TunnelPlan> {
     match s(cfg, "tunnel_mode", "none") {
@@ -950,7 +957,10 @@ pub fn prepare_tunnel(cfg: &V) -> Result<TunnelPlan> {
 }
 /// Activate only a fully validated plan. A previous worker cannot overwrite the next plan's status.
 pub fn activate_tunnel(
-    plan: TunnelPlan, port: u16, state: Arc<Mutex<String>>, epoch: Arc<AtomicU64>,
+    plan: TunnelPlan,
+    port: u16,
+    state: Arc<Mutex<String>>,
+    epoch: Arc<AtomicU64>,
 ) {
     let my_epoch = {
         let mut status = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -959,14 +969,19 @@ pub fn activate_tunnel(
             TunnelPlan::Off => "off",
             TunnelPlan::External => "external (configured; reachability not probed)",
             TunnelPlan::Vps { .. } => "vps: starting",
-        }.into();
+        }
+        .into();
         next
     };
-    let TunnelPlan::Vps { host, remote, key } = plan else { return };
+    let TunnelPlan::Vps { host, remote, key } = plan else {
+        return;
+    };
     thread::spawn(move || {
         let publish = |message: String| {
             let mut status = state.lock().unwrap_or_else(|e| e.into_inner());
-            if epoch.load(Ordering::SeqCst) == my_epoch { *status = message; }
+            if epoch.load(Ordering::SeqCst) == my_epoch {
+                *status = message;
+            }
         };
         let mut delay = 2u64;
         while epoch.load(Ordering::SeqCst) == my_epoch {
@@ -999,13 +1014,14 @@ pub fn activate_tunnel(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let began = Instant::now();
-            if let Ok((mut child, group)) = spawn(&mut ssh) {
+            if let Ok((mut child, _group)) = spawn(&mut ssh) {
                 publish("vps: SSH process running (HTTPS not probed)".into());
                 loop {
                     if epoch.load(Ordering::SeqCst) != my_epoch {
                         let _ = child.kill();
                         let _ = child.wait();
-                        drop(group);
+                        #[cfg(windows)]
+                        drop(_group);
                         return;
                     }
                     match child.try_wait() {
@@ -1013,7 +1029,8 @@ pub fn activate_tunnel(
                         Ok(None) => thread::sleep(Duration::from_millis(250)),
                     }
                 }
-                drop(group);
+                #[cfg(windows)]
+                drop(_group);
             }
             if epoch.load(Ordering::SeqCst) != my_epoch {
                 return;
@@ -1035,7 +1052,10 @@ pub fn activate_tunnel(
 }
 /// Only an explicitly configured route for the authenticated MCP port. Never forwards the admin port.
 pub fn tunnel_start(
-    cfg: &V, port: u16, state: Arc<Mutex<String>>, epoch: Arc<AtomicU64>,
+    cfg: &V,
+    port: u16,
+    state: Arc<Mutex<String>>,
+    epoch: Arc<AtomicU64>,
 ) -> Result<()> {
     let plan = prepare_tunnel(cfg)?;
     activate_tunnel(plan, port, state, epoch);
@@ -1052,7 +1072,10 @@ mod dashboard_review_tests {
         let workspace = dir.path().join("work");
         fs::create_dir(&workspace)?;
         let local_git = |args: &[&str]| -> Result<()> {
-            let status = Command::new("git").current_dir(&workspace).args(args).status()?;
+            let status = Command::new("git")
+                .current_dir(&workspace)
+                .args(args)
+                .status()?;
             ensure!(status.success(), "fixture Git failed");
             Ok(())
         };
@@ -1060,23 +1083,41 @@ mod dashboard_review_tests {
         local_git(&["config", "core.autocrlf", "false"])?;
         fs::write(workspace.join("note.txt"), "original\n")?;
         local_git(&["add", "--", "note.txt"])?;
-        local_git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                    "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"])?;
+        local_git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ])?;
         fs::write(workspace.join("note.txt"), "staged sample\n")?;
         local_git(&["add", "--", "note.txt"])?;
         fs::write(workspace.join("note.txt"), "working sample\n")?;
-        let app = App::load(json!({"workspaces":{"main":workspace},"mode":"safe"}),
-                            &dir.path().join("cfg.json"), &dir.path().join("state"))?;
+        let app = App::load(
+            json!({"workspaces":{"main":workspace},"mode":"safe"}),
+            &dir.path().join("cfg.json"),
+            &dir.path().join("state"),
+        )?;
         for (staged, expected) in [(true, "+staged sample"), (false, "+working sample")] {
             for stat_only in [true, false] {
-                let value = git(&app, "git_diff", &json!({
-                    "path":"note.txt", "staged":staged, "stat_only":stat_only, "context":1
-                }))?;
+                let value = git(
+                    &app,
+                    "git_diff",
+                    &json!({
+                        "path":"note.txt", "staged":staged, "stat_only":stat_only, "context":1
+                    }),
+                )?;
                 let text = value["stdout"].as_str().context("missing diff output")?;
                 assert_eq!(text.contains("diff --git"), !stat_only);
                 assert_eq!(text.contains("@@"), !stat_only);
                 assert_eq!(text.contains(expected), !stat_only);
-                if stat_only { assert!(text.contains("note.txt") && text.contains('|')); }
+                if stat_only {
+                    assert!(text.contains("note.txt") && text.contains('|'));
+                }
             }
         }
         Ok(())
@@ -1086,8 +1127,15 @@ mod dashboard_review_tests {
     fn rejected_restart_does_not_carry_out_any_tunnel_action() {
         let state = Arc::new(Mutex::new("prior state".to_string()));
         let generation = Arc::new(AtomicU64::new(12));
-        assert!(tunnel_start(&json!({"tunnel_mode":"external","public_url":""}),
-                             8877, state.clone(), generation.clone()).is_err());
+        assert!(
+            tunnel_start(
+                &json!({"tunnel_mode":"external","public_url":""}),
+                8877,
+                state.clone(),
+                generation.clone()
+            )
+            .is_err()
+        );
         assert_eq!(generation.load(Ordering::SeqCst), 12);
         assert_eq!(*state.lock().unwrap(), "prior state");
     }

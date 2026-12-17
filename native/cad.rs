@@ -1,12 +1,7 @@
 //! Fixed Windows Automation recipes. No Python, scripting host, pywin32, user code, or edits to an original CAD file.
-use crate::project::{self, App, Change, Node, num, req, s};
-use anyhow::{Context, Result, bail, ensure};
+use crate::project::App;
+use anyhow::{Result, bail};
 use serde_json::{Value as V, json};
-use std::{
-    fs,
-    io::Cursor,
-    path::{Path, PathBuf},
-};
 #[cfg(not(windows))]
 pub fn handle(_: &App, name: &str, _: &V) -> Result<V> {
     if name == "kompas_status" {
@@ -20,6 +15,13 @@ pub fn handle(_: &App, name: &str, _: &V) -> Result<V> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::project::{self, Change, Node, num, req, s};
+    use anyhow::{Context, ensure};
+    use std::{
+        fs,
+        io::Cursor,
+        path::{Path, PathBuf},
+    };
     use windows::{
         Win32::System::{Com::*, Ole::*, Variant::*},
         core::{BSTR, GUID, IUnknown, Interface, PCWSTR},
@@ -570,8 +572,8 @@ mod win {
         let exp = s(a, "expected_sha256", "");
         ensure!(exp.is_empty() || sha == exp, "source changed");
         let fmt = s(a, "format", "pdf");
-        let dry_run = name == "kompas_edit_copy"
-            && a.get("dry_run").and_then(V::as_bool).unwrap_or(true);
+        let dry_run =
+            name == "kompas_edit_copy" && a.get("dry_run").and_then(V::as_bool).unwrap_or(true);
         let publish = name == "kompas_export" || (name == "kompas_edit_copy" && !dry_run);
         if name == "kompas_edit_copy" && !dry_run {
             ensure!(
@@ -754,7 +756,11 @@ mod win {
         result["source"] = json!(src.label);
         result["source_sha256"] = json!(sha);
         if let Some(dst) = dst {
-            let src_out = if name == "kompas_edit_copy" { &work } else { &out };
+            let src_out = if name == "kompas_edit_copy" {
+                &work
+            } else {
+                &out
+            };
             let data = project::read(src_out, project::MAX)?;
             ensure!(!data.is_empty(), "empty CAD output");
             if name == "kompas_export" {

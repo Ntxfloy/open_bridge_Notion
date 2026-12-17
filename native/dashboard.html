@@ -6,6 +6,7 @@
 <title>Open Notion Bridge, Rust</title>
 <style>
 :root,[data-theme="dark"]{
+  color-scheme:dark;
   --surface-page:#0b0d10;
   --surface-base:#111419;
   --surface-raised:#171b22;
@@ -16,7 +17,7 @@
   --border-strong:rgba(255,255,255,0.24);
   --text-primary:#f1f3f5;
   --text-secondary:#a1a8b3;
-  --text-muted:#767f8d;
+  --text-muted:#939eae;
   --action-primary:#4e5be0;
   --action-primary-hover:#5663e6;
   --action-primary-active:#3f4bc9;
@@ -45,6 +46,7 @@
   --ease-out:cubic-bezier(0.16,1,0.3,1);
 }
 [data-theme="light"]{
+  color-scheme:light;
   --surface-page:#f6f7f9;
   --surface-base:#ffffff;
   --surface-raised:#ffffff;
@@ -79,7 +81,10 @@
 }
 
 *{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+::placeholder{color:var(--text-muted);opacity:1}
 html,body{overflow-x:clip}
+html{scroll-padding-top:72px}
 body{
   font-family:system-ui,-apple-system,"Segoe UI",Roboto,Inter,sans-serif;
   font-size:14px;
@@ -130,26 +135,26 @@ code,.mono{
 .pill svg{width:13px;height:13px;flex-shrink:0}
 
 /* Shell */
-.shell{max-width:1240px;margin:0 auto;padding:32px 24px 64px;display:flex;flex-direction:column;gap:28px}
+.shell{max-width:1240px;margin:0 auto;padding:22px 24px 48px;display:flex;flex-direction:column;gap:20px}
 
 /* Hero Endpoint Band (One thing leads) */
 .hero{
   background:var(--surface-base);border:1px solid var(--border-subtle);
-  border-radius:var(--radius-lg);padding:28px;box-shadow:var(--shadow-sm);
+  border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow-sm);
 }
 .hero-head{
   display:flex;align-items:flex-end;justify-content:space-between;gap:20px;flex-wrap:wrap;
-  margin-bottom:24px;
+  margin-bottom:16px;
 }
 .eyebrow{
   font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;
   color:var(--text-muted);margin-bottom:6px;
 }
 .hero-title{
-  font-size:36px;line-height:1.1;font-weight:700;letter-spacing:-0.03em;
+  font-size:26px;line-height:1.15;font-weight:700;letter-spacing:-0.03em;
   color:var(--text-primary);max-width:22ch;
 }
-.hero-sub{font-size:14px;color:var(--text-secondary);max-width:60ch;margin-top:8px}
+.hero-sub{font-size:13px;color:var(--text-secondary);max-width:70ch;margin-top:6px;overflow-wrap:anywhere}
 .hero-fields{
   display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;
 }
@@ -199,14 +204,14 @@ code,.mono{
 .panel-desc{font-size:13px;color:var(--text-secondary);margin-top:3px;max-width:62ch}
 
 /* Inputs */
-input[type=text],input[type=password],input[type=number],select{
+input[type=text],input[type=password],input[type=number],input[type=search],select,textarea{
   width:100%;min-height:36px;padding:7px 11px;font-size:13px;
   color:var(--text-primary);background:var(--surface-raised);
   border:1px solid var(--border-default);border-radius:var(--radius-sm);
   transition:border-color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out);
 }
-input:hover,select:hover{border-color:var(--border-strong)}
-input:focus-visible,select:focus-visible{
+input:hover,select:hover,textarea:hover{border-color:var(--border-strong)}
+input:focus-visible,select:focus-visible,textarea:focus-visible{
   outline:none;border-color:var(--focus-ring);box-shadow:0 0 0 3px rgba(91,103,232,0.22);
 }
 input[aria-invalid="true"]{border-color:var(--action-destructive)}
@@ -342,25 +347,46 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
   font-size:11px;font-weight:700;padding:1px 6px;border-radius:var(--radius-pill);
   background:var(--surface-hover);color:var(--text-secondary);
 }
-.console-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.console-tools{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:12px 16px;border-bottom:1px solid var(--border-subtle);
+}
+.console-tools input[type=search]{flex:1 1 190px;width:auto;min-width:0}
+.console-tools select{width:auto;max-width:100%}
+.filter-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer}
+.filter-check input{width:15px;height:15px;accent-color:var(--action-primary)}
+.result-meta{font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.panel-meta{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:8px 16px;background:var(--surface-raised);
+}
+.panel-notice{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--status-warn-bg);color:var(--status-warn-text)}
+.log-flag{color:var(--status-warn-text)}
+.log-flag:empty{display:none}
+.btn[aria-pressed=true]:not(.btn-icon){background:var(--status-warn-bg);color:var(--status-warn-text)}
+.badge.clearable{display:flex;align-items:center;gap:6px;font-family:inherit;cursor:pointer;padding:4px 10px}
+.badge.clearable:focus-visible,.jump-btn:focus-visible,summary:focus-visible,.prompt-pick:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
 .console-body{padding:0}
 .tab-panel{display:none}
 .tab-panel.active{display:block}
 
 /* Activity Table */
-.log-table{max-height:400px;overflow-y:auto}
+.log-table:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.log-table{position:relative;max-height:400px;overflow-y:auto;overflow-anchor:none}
 .log-row{
-  display:grid;grid-template-columns:72px 74px 180px minmax(0,1fr) 64px;gap:12px;align-items:baseline;
+  display:grid;grid-template-columns:72px 88px clamp(115px,16vw,180px) minmax(0,1fr) max-content;gap:12px;align-items:baseline;
   padding:9px 16px;border-bottom:1px solid var(--border-subtle);font-size:12px;
 }
 .log-row:last-child{border-bottom:0}
 .log-row:hover{background:var(--surface-subtle)}
 .log-row.err{background:var(--status-err-bg)}
 .log-ts{color:var(--text-muted)}
-.log-name{font-weight:700;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.log-row .badge{display:inline-flex;white-space:nowrap}
+.log-name{font-weight:700;color:var(--text-primary);overflow-wrap:anywhere}
 .log-detail{color:var(--text-secondary);word-break:break-word}
 .log-err{color:var(--status-err-text);display:block;margin-top:2px;font-weight:600}
-.log-ms{text-align:right;color:var(--text-muted)}
+.log-ms{min-width:64px;text-align:right;color:var(--text-muted)}
+.log-ms.slow{color:var(--status-warn-text)}
 
 /* Generic List in Tabs */
 .tab-list{max-height:380px;overflow-y:auto}
@@ -373,18 +399,197 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
 
 /* Tools Index */
 .tools-grid{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));
-  gap:1px;background:var(--border-subtle);max-height:400px;overflow-y:auto;
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr));
+  align-items:start;gap:10px;padding:14px;max-height:480px;overflow-y:auto;
 }
-.tool-cell{background:var(--surface-base);padding:12px 14px}
-.tool-cell:hover{background:var(--surface-subtle)}
-.tool-cell b{display:block;font-size:12px;color:var(--text-primary);margin-bottom:3px}
-.tool-cell span{font-size:12px;color:var(--text-secondary);display:block}
+.tools-grid>.empty{grid-column:1/-1}
+.tool-cell{
+  background:var(--surface-raised);border:1px solid var(--border-default);
+  border-radius:var(--radius-md);color:var(--text-secondary);font-size:12px;overflow-wrap:anywhere;
+}
+.tool-cell[open]{border-color:var(--focus-ring)}
+.tool-cell summary{display:block;padding:12px;cursor:pointer;list-style:none;border-radius:inherit}
+.tool-cell summary::-webkit-details-marker{display:none}
+.tool-cell summary:hover{background:var(--surface-hover)}
+.tool-name{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--text-primary);font-size:13px}
+.tool-name::after{content:'+';font:500 17px/1 system-ui;color:var(--text-muted)}
+.tool-cell[open] .tool-name::after{content:'−'}
+.tool-desc{display:block;margin:6px 0}
+.tool-legend>span{flex:1 1 270px}
+.tool-meta{display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap;margin-top:6px}
+.tool-reasons{padding:9px 10px;margin:0 12px 9px;border-radius:var(--radius-sm);background:var(--surface-subtle);color:var(--text-secondary)}
+.tool-reasons li{margin-left:1.2em;list-style-type:disc}
+.tool-reasons li+li{margin-top:4px}
+.tool-fields{margin:0 12px;border-top:1px solid var(--border-default);padding:8px 0}
+.tool-param{padding:5px 0}
+.tool-param+.tool-param{border-top:1px solid var(--border-subtle)}
+.tool-constraint{display:block;color:var(--text-secondary);margin:2px 0}
+.tool-param code{color:var(--text-primary)}
+.tool-actions{display:flex;gap:4px;flex-wrap:wrap;padding:0 8px 10px}
+
+/* Prompt composer. Values stay in the local form until an explicit preview. */
+.prompt-workbench{display:grid;grid-template-columns:minmax(210px,1fr) minmax(0,2fr);min-height:300px}
+.prompt-workbench>.empty{grid-column:1/-1}
+.prompt-list{padding:12px;border-right:1px solid var(--border-subtle)}
+.prompt-pick{
+  display:block;text-align:left;width:100%;padding:10px;border:1px solid transparent;
+  border-radius:var(--radius-sm);cursor:pointer;font:inherit;color:var(--text-primary);
+  background:transparent;overflow-wrap:anywhere;
+}
+.prompt-pick:hover{background:var(--surface-subtle)}
+.prompt-pick[aria-pressed=true]{background:rgba(91,103,232,0.12);border-color:var(--focus-ring)}
+.prompt-pick code{display:block;color:var(--text-secondary);font-size:12px;margin-top:2px}
+.prompt-editor{display:grid;align-content:start;gap:12px;padding:18px;overflow-wrap:anywhere}
+.prompt-editor h3{font-size:16px}
+.prompt-editor p{color:var(--text-secondary);font-size:13px}
+.prompt-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
+.prompt-fields .field-block:last-child:nth-child(odd){grid-column:1/-1}
+.field-hint{font-size:12px;color:var(--text-secondary)}
+.prompt-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.prompt-preview{height:clamp(200px,32vh,360px);min-height:160px;resize:vertical;line-height:1.55}
+.prompt-notice{color:var(--status-err-text);overflow-wrap:anywhere;font-size:13px}
+.prompt-notice:empty{display:none}
+
+
+/* Local project session records. Records are not process state or tool telemetry. */
+.session-bar,.session-bar-actions,.session-actions,.session-facts,.session-side-foot{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+}
+.session-bar{padding:12px 16px;justify-content:space-between}
+.session-bar>.field-block{flex:1 1 190px;max-width:320px}
+.session-bar-actions{align-self:flex-end}
+.session-create,.session-side,.session-main,.session-update{padding:16px}
+.session-create{border-block:1px solid var(--border-subtle);background:var(--surface-raised)}
+.session-create .field-hint,.session-create .session-actions{margin-top:8px}
+.session-fields,.session-counter-inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}
+.session-wide{grid-column:1/-1}
+.session-workbench{display:grid;grid-template-columns:minmax(230px,1fr) minmax(0,1.5fr);border-top:1px solid var(--border-subtle)}
+.session-side{border-right:1px solid var(--border-subtle)}
+.session-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:10px}
+.session-search,.session-page-facets{grid-column:1/-1}
+.session-search-line{display:flex;align-items:stretch;gap:6px;min-width:0}
+.session-search-line input{min-width:0;flex:1}
+.session-search .field-hint{margin-top:5px}
+.session-filters select{min-width:0}
+.session-id-box{margin:2px 0 10px;padding:7px 10px}
+.session-id-box form{margin-top:7px}
+.session-opened-elsewhere{margin-bottom:8px}
+.session-list{display:grid;gap:6px;max-height:430px;overflow:auto;padding:2px;overflow-wrap:anywhere}
+.session-pick{
+  display:grid;gap:3px;text-align:left;width:100%;padding:10px;
+  color:var(--text-primary);background:var(--surface-raised);
+  border:1px solid var(--border-default);border-radius:var(--radius-sm);
+  cursor:pointer;font:inherit;overflow-wrap:anywhere;
+}
+.session-pick:hover{background:var(--surface-subtle)}
+.session-pick[aria-pressed=true]{border-color:var(--focus-ring);background:rgba(91,103,232,0.12)}
+.session-pick:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px}
+.session-row-top,.session-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.session-row-top b{font-size:13px}
+.session-pick .session-identity{font-size:12px}
+.session-pick-meta{display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap}
+.session-identity{color:var(--text-secondary)}
+.session-side-foot{justify-content:space-between;margin-top:10px}
+.session-main{overflow-wrap:anywhere}
+.session-main .empty{padding:30px 6px}
+.session-head h3{font-size:18px}
+.session-head .eyebrow{margin-bottom:2px;text-transform:none;font-family:ui-monospace,monospace;letter-spacing:normal}
+.session-goal,.session-facts,.session-metrics,.session-history,.session-disclosure,.session-warning{margin-top:12px}
+.session-goal p,.session-events p{white-space:pre-wrap}
+.session-facts,.session-metrics{font-size:12px;color:var(--text-secondary)}
+.session-facts code{font-size:11px;overflow-wrap:anywhere;background:var(--surface-subtle);border-radius:4px;padding:2px 6px}
+.session-facts #sessionUpdated{flex-basis:100%}
+.session-metrics,.session-disclosure{
+  border:1px solid var(--border-subtle);border-radius:var(--radius-md);
+  padding:10px 12px;background:var(--surface-raised);
+}
+.session-metrics ul{list-style:none;display:flex;flex-wrap:wrap;gap:5px 12px;margin-top:4px}
+.session-disclosure summary{cursor:pointer;color:var(--text-secondary);font-weight:600;list-style-position:inside}
+.session-disclosure p,.session-disclosure textarea,.session-disclosure>button{margin-top:8px}
+.session-disclosure textarea{display:block;min-height:145px;resize:vertical}
+.session-events{list-style:none;max-height:268px;overflow:auto}
+.session-events li{border-bottom:1px solid var(--border-subtle);padding:8px 0}
+.session-events li:last-child{border-bottom:0}
+.session-events header{display:flex;align-items:baseline;gap:5px 12px;flex-wrap:wrap}
+.session-events time{color:var(--text-muted);font-size:12px}
+.session-events p{font-size:13px;margin-top:3px}
+.session-update{margin-top:12px;padding:12px 0 0;border-top:1px solid var(--border-subtle)}
+.session-update textarea{display:block;margin:6px 0}
+.session-create textarea,.session-update textarea{resize:vertical;font-family:inherit}
+.session-counter-inputs{grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
+.session-update .session-actions{margin-top:10px}
+.session-warning{border-radius:var(--radius-sm)}
+.session-create [aria-invalid=true],.session-update [aria-invalid=true]{border-color:var(--action-destructive)}
+.session-observed summary{color:var(--text-primary)}
+.session-observed summary .badge{margin-left:4px}
+.session-measures{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:6px;margin:9px 0;
+}
+.session-measures>div{border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:7px 9px}
+.session-measures>div:last-child{grid-column:1/-1;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.session-measures dt{font-size:11px;color:var(--text-secondary)}
+.session-measures dd{font-size:14px;font-weight:700}
+.session-read-tools{list-style:none;margin:8px 0;font-size:12px}
+.session-read-tools li{padding:7px 0;border-bottom:1px solid var(--border-subtle)}
+.session-read-tools li:last-child{border-bottom:0}
+.session-read-tools code{display:block;color:var(--text-primary);font-weight:600}
+.session-read-tools span{color:var(--text-secondary)}
+.session-evidence summary{color:var(--text-primary)}
+.session-evidence .btn.armed{background:var(--status-warn-bg);color:var(--status-warn-text)}
+.session-evidence summary .badge{margin-left:4px}
+.evidence-list{list-style:none;display:grid;gap:6px;margin-top:8px}
+.evidence-list:empty{margin-top:0}
+.evidence-row{border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:8px 10px}
+.evidence-row-head,.evidence-row-foot{display:flex;align-items:center;justify-content:space-between;gap:5px 8px;flex-wrap:wrap}
+.evidence-row-head code{font-size:13px;font-weight:600;overflow-wrap:anywhere;min-width:0}
+.evidence-row-foot{margin-top:4px}
+.evidence-times{display:grid;gap:1px;color:var(--text-secondary);font-size:12px}
+.evidence-form{display:grid;gap:5px;margin-top:10px}
+.evidence-input{display:flex;gap:8px}
+.evidence-input input{min-width:0}
+
+
+
+/* Quick navigation: native modal keeps keyboard focus inside the palette. */
+kbd{
+  font:500 11px/1.5 ui-monospace,monospace;padding:1px 5px;
+  border-radius:4px;border:1px solid var(--border-default);color:var(--text-secondary);
+}
+.jump-btn{
+  background:var(--surface-raised);border:1px solid var(--border-default);border-radius:var(--radius-sm);
+  color:var(--text-secondary);padding:6px 10px;display:flex;align-items:center;gap:10px;cursor:pointer;
+  min-width:190px;font-size:13px;
+}
+.jump-btn:hover{border-color:var(--border-strong)}
+.jump-btn kbd{margin-left:auto}
+.launcher{
+  inset:10vh auto auto 50%;transform:translateX(-50%);width:min(580px,94vw);max-height:80vh;
+  color:var(--text-primary);background:var(--surface-base);border:1px solid var(--border-strong);
+  box-shadow:var(--shadow-md);border-radius:var(--radius-lg);
+}
+.launcher::backdrop{background:rgba(0,0,0,0.55)}
+.jump-head{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid var(--border-subtle)}
+.jump-head input{min-width:0}
+.jump-options{max-height:44vh;overflow-y:auto;padding:6px}
+.jump-option{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;font-size:13px;border-radius:var(--radius-sm);cursor:pointer;overflow-wrap:anywhere}
+.jump-option small{display:block;color:var(--text-secondary);font-size:12px;margin-top:1px}
+.jump-option span{font-size:12px;color:var(--text-secondary);flex-shrink:0}
+.jump-option[aria-selected=true]{background:var(--surface-hover);box-shadow:inset 3px 0 var(--focus-ring)}
+.jump-option:hover{background:var(--surface-subtle)}
+.jump-foot{padding:9px 16px;font-size:12px;color:var(--text-secondary);border-top:1px solid var(--border-subtle)}
+
+.meta-links,.field-label,.badge,.pill,.ws-alias,.panel-desc{overflow-wrap:anywhere}
+.meta-links>*{min-width:0}
+.hero-head>div{min-width:0}
+.pill{max-width:100%}
+.pill span{min-width:0}
 
 .empty{padding:36px 16px;text-align:center;color:var(--text-muted);font-size:13px}
 
 /* Toast */
 .toast{
+  max-width:calc(100vw - 40px);overflow-wrap:anywhere;
   position:fixed;right:20px;bottom:20px;z-index:50;
   display:inline-flex;align-items:center;gap:8px;padding:10px 14px;
   border-radius:var(--radius-md);background:var(--surface-raised);
@@ -396,21 +601,87 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
 .toast.show{opacity:1;transform:translateY(0)}
 .toast.err{border-color:var(--action-destructive);color:var(--status-err-text)}
 
+@media(min-width:1180px){
+  .session-filters{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 @media(max-width:960px){
-  .hero-fields,.split{grid-template-columns:1fr}
+  html{scroll-padding-top:120px}
+  .jump-btn{min-width:0}
+  .topbar-inner{gap:10px}
+  .topbar-right{max-width:100%}
+  .prompt-workbench{grid-template-columns:minmax(200px,1fr) minmax(0,2fr)}
+  .hero-fields,.split{grid-template-columns:minmax(0,1fr)}
   .drawer-grid{grid-template-columns:1fr 1fr}
   .drawer-grid .span2{grid-column:span 2}
 }
 @media(max-width:640px){
+  html{scroll-padding-top:10px}
+  .topbar{position:static}
+  .jump-btn kbd,.jump-foot{display:none}
+  .jump-btn{padding:7px;gap:5px}
+  .topbar-inner{padding-block:10px}
+  .topbar-right{gap:5px}
+  .brand{gap:7px}
+  .ver-chip{display:none}
+  .pill{white-space:normal;font-size:11px;padding:4px 8px}
   .topbar-inner,.shell{padding-left:14px;padding-right:14px}
-  .hero{padding:18px}
-  .hero-title{font-size:26px}
+  .hero{padding:14px}
+  .hero-title{font-size:22px}
+  .field-label,.hero-head button{white-space:normal;flex-wrap:wrap}
+  .shell{gap:14px;padding-block:14px 36px}
+  .console-bar,.console-tools,.panel-meta{padding:10px}
+  .tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+  .tab{font-size:12px;text-align:left;justify-content:space-between;padding:6px;min-height:36px}
+  .tab:first-child,.tab:last-child:nth-child(even){grid-column:1/-1}
+  .session-workbench{grid-template-columns:minmax(0,1fr)}
+  .session-side{border-right:0;border-bottom:1px solid var(--border-subtle)}
+  .session-bar,.session-create,.session-side,.session-main{padding:12px}
+  .session-bar>.field-block{max-width:none}
+  .session-bar-actions{justify-content:space-between}
+  .session-main .session-actions .btn{min-height:40px}
+  .session-events{max-height:210px}
+  .session-measures{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .session-evidence .evidence-input{flex-wrap:wrap}
+  .evidence-input input{font-size:16px}
+  .session-filters input,.session-filters select,.session-id-box input,.session-create input,.session-create textarea,.session-counter-inputs input,.session-update textarea{font-size:16px}
+  .session-main .btn{min-height:36px}
+  .panel-notice{flex-wrap:wrap}
+  .endpoint-group{flex-wrap:wrap}
+  #mcpUrl{flex:1 1 235px}
+  #copyUrlBtn{flex-grow:1}
+  .console-tools input[type=search],.prompt-fields input,.prompt-fields select,.jump-head input{font-size:16px;min-width:0}
+  .console-tools input[type=search]{flex-basis:100%}
+  .prompt-fields,.prompt-workbench{grid-template-columns:minmax(0,1fr)}
+  .prompt-list{
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;
+    padding:10px;border-right:0;border-bottom:1px solid var(--border-subtle);
+  }
+  .prompt-pick{font-size:12px;padding:8px;min-height:40px;border-color:var(--border-default)}
+  .prompt-pick:last-child:nth-child(odd){grid-column:1/-1}
+  .prompt-actions .btn{flex-grow:1}
+  .prompt-editor{padding:12px}
+  .prompt-pick code{display:none}
+  .tool-toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .tool-toolbar input[type=search]{grid-column:1/-1}
+  .tool-toolbar select{width:100%;min-width:0;padding-inline:8px}
+  .tool-toolbar #resetTools{justify-self:end}
+  .tool-toolbar #toolStats{grid-column:1/-1}
+  .tool-legend{align-items:flex-start}
+  .tool-legend>span{flex-basis:180px}
+  .tool-actions .btn{font-size:12px;padding-inline:7px;min-height:36px}
   .panel{padding:16px}
+  .ws-row{align-items:flex-start;flex-direction:column}
+  .ws-info{width:100%}
+  .ws-acts,.tab-row{flex-wrap:wrap}
+  .ws-acts{max-width:100%}
+  .tab-row .ws-info{flex:auto}
   .ws-add{grid-template-columns:1fr}
   .drawer-grid{grid-template-columns:1fr}
   .drawer-grid .span2{grid-column:span 1}
-  .log-row{grid-template-columns:64px 62px minmax(0,1fr);gap:8px}
-  .log-detail,.log-ms{grid-column:1/-1}
+  .log-row{grid-template-columns:64px 88px minmax(0,1fr);gap:6px;padding:9px 10px}
+  .log-detail{grid-column:1/-1}
+  .log-ms{grid-column:3/4;grid-row:1}
+  .log-name{grid-column:1/-1;grid-row:2}
 }
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{transition-duration:0.01ms!important;animation-duration:0.01ms!important}
@@ -428,6 +699,10 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
       <span class="brand-name">Open Notion Bridge</span>
       <span class="ver-chip mono" id="verText">Rust</span>
     </div>
+    <button class="jump-btn" id="quickOpen" type="button" aria-label="Быстрый переход" aria-haspopup="dialog" aria-controls="launcher" aria-keyshortcuts="Control+k Meta+k">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+      <span>Перейти</span><kbd>Ctrl K</kbd>
+    </button>
     <div class="topbar-right">
       <div class="pill" id="srvPill" role="status">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>
@@ -446,12 +721,12 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
 
 <main class="shell">
   <!-- 1. Hero Endpoint Band (Primary Focal Point) -->
-  <section class="hero" aria-labelledby="heroTitle">
+  <section class="hero" id="connection" aria-labelledby="heroTitle">
     <div class="hero-head">
       <div>
         <div class="eyebrow">Локальная панель управления MCP</div>
-        <h1 class="hero-title" id="heroTitle">Подключение к мосту</h1>
-        <p class="hero-sub">Скопируйте публичный URL и Bearer-токен для ClickUp или Notion. Все изменения сохраняются в <code id="cfgPathText">bridge-rust.json</code> и применяются без перезапуска.</p>
+        <h1 class="hero-title" id="heroTitle" tabindex="-1">Подключение к мосту</h1>
+        <p class="hero-sub">Настройки вступают в силу без перезапуска. Файл: <code id="cfgPathText">bridge-rust.json</code></p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-sm" id="toggleTunnelDrawer" type="button" aria-expanded="false" aria-controls="tunnelDrawer">
@@ -471,9 +746,9 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
           <label for="mcpUrl">MCP URL (Streamable HTTP)</label>
           <span class="mono" id="tunDetail">...</span>
         </div>
-        <div class="input-group">
+        <div class="input-group endpoint-group">
           <input type="text" id="mcpUrl" class="mono" readonly value="Загрузка...">
-          <button class="btn btn-primary" id="copyUrlBtn" type="button">
+          <button class="btn btn-primary" id="copyUrlBtn" type="button" disabled>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
             Копировать URL
           </button>
@@ -500,7 +775,15 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
         <span>Локально: <code id="localUrl">...</code></span>
         <span>Legacy SSE: <code id="sseUrl">...</code></span>
       </div>
-      <span class="num" id="toolsCountText">...</span>
+      <div class="topbar-right">
+        <button class="btn btn-sm btn-ghost num" id="toolsCountText" type="button" data-jump="tools" title="Число инструментов в списке MCP, не гарантия их выполнения">Инструменты</button>
+        <button class="btn btn-sm" type="button" data-jump="workspaces">Папки</button>
+        <button class="btn btn-sm" type="button" data-jump="access">Доступ</button>
+      </div>
+    </div>
+    <div id="statusWarning" class="panel-notice" hidden>
+      <span role="status">Нет связи с мостом. Данные могут быть устаревшими.</span>
+      <button class="btn btn-sm" id="retryStatus" type="button">Повторить</button>
     </div>
 
     <div class="drawer" id="tunnelDrawer">
@@ -537,12 +820,275 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
     </div>
   </section>
 
-  <!-- 2. Asymmetric 7/5 Split: Workspaces + Access Control -->
+  <!-- Telemetry, MCP catalog and local prompt previews -->
+  <section class="console" id="console" aria-label="Консоль мониторинга">
+    <div class="console-bar">
+      <div class="tabs" role="tablist" aria-label="Разделы консоли">
+        <button class="tab" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="true" data-tab="logs">
+          Журнал активности <span class="tab-count num" id="cntLogs">0</span>
+        </button>
+        <button class="tab" role="tab" id="tab-tools" aria-controls="panel-tools" aria-selected="false" tabindex="-1" data-tab="tools">
+          Инструменты <span class="tab-count num" id="cntTools">0</span>
+        </button>
+        <button class="tab" role="tab" id="tab-prompts" aria-controls="panel-prompts" aria-selected="false" tabindex="-1" data-tab="prompts">
+          Подсказки <span class="tab-count num" id="cntPrompts">0</span>
+        </button>
+        <button class="tab" role="tab" id="tab-sessions" aria-controls="panel-sessions" aria-selected="false" tabindex="-1" data-tab="sessions">
+          Сессии <span class="tab-count num" id="cntSessions" hidden></span>
+        </button>
+        <button class="tab" role="tab" id="tab-changes" aria-controls="panel-changes" aria-selected="false" tabindex="-1" data-tab="changes">
+          Изменения и откат <span class="tab-count num" id="cntChanges">0</span>
+        </button>
+        <button class="tab" role="tab" id="tab-procs" aria-controls="panel-procs" aria-selected="false" tabindex="-1" data-tab="procs">
+          Процессы <span class="tab-count num" id="cntProcs">0</span>
+        </button>
+      </div>
+    </div>
+    <div class="console-body">
+      <div class="tab-panel active" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs">
+        <div class="console-tools" id="logControls">
+          <input type="search" id="logFilter" aria-keyshortcuts="/" placeholder="Поиск по журналу  /" aria-label="Фильтр журнала" autocomplete="off" spellcheck="false">
+          <select id="logKind" aria-label="Тип записи">
+            <option value="">Все события</option><option value="tool">Вызовы</option><option value="config">Настройки</option>
+          </select>
+          <label class="filter-check"><input type="checkbox" id="logErrOnly"> Только ошибки</label>
+          <label class="filter-check"><input type="checkbox" id="logSlow"> От 1 с</label>
+          <button class="btn btn-sm btn-ghost" id="resetLogs" type="button" hidden>Сбросить фильтры</button>
+          <button class="btn btn-sm" id="pauseLogs" aria-pressed="false" title="Остановить прокрутку. Новые записи останутся в буфере, максимум 350." type="button">Пауза</button>
+          <button class="btn btn-sm btn-ghost" id="clearLogsBtn" type="button" title="Только в этой вкладке браузера. Файл журнала не изменится." disabled>Скрыть записи</button>
+        </div>
+        <div class="panel-meta result-meta">
+          <button class="badge clearable" id="logToolScope" type="button" title="Снять фильтр по инструменту" hidden></button>
+          <span id="logStats" title="P95: в 95% показанных вызовов время не больше этой величины. Настройки не учитываются.">Время в UTC</span>
+          <span class="log-flag" id="logBuffer"></span>
+        </div>
+        <div class="panel-notice" id="logWarning" hidden>
+          <span role="status">Журнал не обновляется. Показаны последние полученные записи.</span>
+          <button class="btn btn-sm" type="button" id="retryLogs">Повторить</button>
+        </div>
+        <div class="panel-notice" role="status" id="diskWarning" hidden></div>
+        <div class="log-table mono" id="logBox" role="region" aria-label="События журнала" tabindex="0"><div class="empty">Ожидание первых запросов от агента...</div></div>
+      </div>
+      <div class="tab-panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools">
+        <div class="console-tools tool-toolbar">
+          <input type="search" id="toolFilter" aria-keyshortcuts="/" placeholder="Название, описание или параметр  /" aria-label="Поиск инструмента" autocomplete="off" spellcheck="false">
+          <select id="toolGroup" aria-label="Группа инструментов"><option value="">Все группы</option></select>
+          <select id="toolAvailability" aria-label="Статус инструмента">
+            <option value="">Любой статус</option>
+            <option value="available">Без явной блокировки</option>
+            <option value="limited">С ограничениями</option>
+            <option value="disabled">Недоступны</option>
+            <option value="unknown">Статус не проверен</option>
+          </select>
+          <label class="filter-check" title="Оставить инструменты, чья схема содержит параметр предпросмотра dry_run"><input type="checkbox" id="toolDryRun"> Есть dry_run</label>
+          <button class="btn btn-sm btn-ghost" id="resetTools" type="button" hidden>Сбросить фильтры</button>
+          <span class="result-meta" id="toolStats" role="status"></span>
+        </div>
+        <div class="panel-meta result-meta tool-legend">
+          <span>Показаны общие ограничения сборки и настроек. Статус не подтверждает права на конкретную папку, аргументы или успех вызова.</span>
+          <button class="btn btn-sm" type="button" id="refreshTools">Обновить</button>
+        </div>
+        <div class="panel-meta result-meta" id="toolSync" role="status" hidden></div>
+        <div class="tools-grid" id="toolsGrid"><div class="empty">Загрузка инструментов…</div></div>
+      </div>
+      <div class="tab-panel" id="panel-prompts" role="tabpanel" aria-labelledby="tab-prompts">
+        <div class="panel-meta result-meta">Соберите запрос для AI-клиента. Предпросмотр не читает файлы, не запускает команды и не отправляет текст модели.</div>
+        <div class="prompt-workbench" id="promptBox">
+          <div class="prompt-list" id="promptList" role="group" aria-label="Шаблоны запросов" hidden></div>
+          <form class="prompt-editor" id="promptForm" autocomplete="off" novalidate hidden>
+            <div><h3 id="promptTitle"></h3><p id="promptDesc"></p></div>
+            <datalist id="projectAliases"></datalist>
+            <div class="prompt-fields" id="promptFields"></div>
+            <div class="prompt-actions">
+              <button class="btn btn-primary" type="submit" id="previewPrompt">Предпросмотр</button>
+              <button class="btn" type="button" id="copyPrompt" disabled>Скопировать запрос</button>
+              <button class="btn btn-ghost" type="button" id="resetPrompt">Очистить этот шаблон</button>
+            </div>
+            <div class="prompt-notice" role="alert" id="promptError"></div>
+            <div id="promptOutput" class="field-block" hidden>
+              <label class="field-label" for="promptPreview">Текст для AI-клиента</label>
+              <span class="field-hint" id="promptHint">В запрос входят введённые пути и текст. Перед копированием проверьте, нет ли личных данных.</span>
+              <textarea readonly spellcheck="false" class="prompt-preview" id="promptPreview" aria-describedby="promptHint"></textarea>
+            </div>
+          </form>
+          <div class="empty" id="promptState">Загрузка подсказок…</div>
+        </div>
+      </div>
+      <div class="tab-panel" id="panel-sessions" role="tabpanel" aria-labelledby="tab-sessions">
+        <div class="session-bar">
+          <div class="field-block">
+            <label class="field-label" for="sessionProject">Проект</label>
+            <select id="sessionProject" disabled><option value="">Загрузка проектов…</option></select>
+          </div>
+          <div class="session-bar-actions">
+            <button type="button" class="btn" id="refreshSessions" disabled>Обновить</button>
+            <button type="button" class="btn btn-primary" id="newSession" aria-controls="sessionCreateForm" aria-expanded="false" disabled>Новая сессия</button>
+          </div>
+        </div>
+        <div class="panel-meta result-meta">
+          <span>Сессия хранит цель и отметки. Агент, роль, состояние и ручные счётчики указаны участником. Вызовы чтения учитываются отдельно.</span>
+          <span id="sessionFreshness" role="status"></span>
+        </div>
+        <form class="session-create" id="sessionCreateForm" autocomplete="off" novalidate hidden>
+          <h3>Новая сессия</h3>
+          <div class="session-fields">
+            <label class="field-block session-wide"><span class="field-label">Название *</span><input name="title" type="text" required maxlength="160" placeholder="Проверка чертежа"></label>
+            <label class="field-block"><span class="field-label">Агент *</span><input name="agent" type="text" required maxlength="80" placeholder="Астра"></label>
+            <label class="field-block"><span class="field-label">Роль</span><input name="role" type="text" maxlength="80" placeholder="КОМПАС"></label>
+            <label class="field-block session-wide"><span class="field-label">Цель *</span><textarea name="goal" rows="2" required maxlength="1000" placeholder="Как понять, что задача выполнена?"></textarea></label>
+          </div>
+          <p class="field-hint">Название, агент и цель обязательны. Не включайте пароли, токены или другие личные данные.</p>
+          <div class="prompt-notice" id="sessionCreateError" role="alert"></div>
+          <div class="session-actions">
+            <button type="submit" class="btn btn-primary" id="createSession">Создать</button>
+            <button type="button" class="btn btn-ghost" id="cancelSession">Отмена</button>
+          </div>
+        </form>
+        <div class="session-workbench">
+          <div class="session-side">
+            <div class="session-filters" aria-label="Фильтры сессий">
+              <form id="sessionSearchForm" class="session-search" autocomplete="off" novalidate>
+                <div class="session-search-line">
+                  <input type="search" id="sessionFilter" aria-keyshortcuts="/" aria-describedby="sessionSearchHint"
+                         aria-label="Поиск сессии по названию, агенту или роли" placeholder="Имя, роль, название  /"
+                         maxlength="128" autocomplete="off" spellcheck="false">
+                  <button type="submit" class="btn btn-sm" id="runSessionSearch">Найти</button>
+                </div>
+                <p class="field-hint" id="sessionSearchHint">Поиск по всем страницам текущего проекта.</p>
+                <p class="prompt-notice" id="sessionSearchError" role="alert"></p>
+              </form>
+              <select id="sessionAgent" aria-label="Фильтр по агенту среди загруженных"><option value="">Все агенты</option></select>
+              <select id="sessionStatus" aria-label="Фильтр по состоянию сессии">
+                <option value="">Все статусы</option><option value="active">В работе</option><option value="complete">Завершены</option><option value="archived">В архиве</option>
+              </select>
+              <select id="sessionDate" aria-label="Фильтр по времени последней отметки среди загруженных">
+                <option value="">Все даты</option><option value="1">За 24 часа</option><option value="7">За 7 дней</option><option value="30">За 30 дней</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-ghost" id="clearSessionSearch" hidden>Сбросить фильтры</button>
+              <p class="field-hint session-page-facets" id="sessionPageFacets" hidden>Агент и дата уточняют только уже загруженные совпадения.</p>
+            </div>
+            <details class="session-disclosure session-id-box" id="sessionIdBox">
+              <summary>По точному ID</summary>
+              <form id="sessionIdForm" class="session-search-line" autocomplete="off" novalidate>
+                <input type="text" class="mono" id="sessionExactId" aria-label="ID сессии из 32 символов"
+                       placeholder="ID сессии" maxlength="32" autocomplete="off" spellcheck="false" autocapitalize="off">
+                <button type="submit" class="btn btn-sm" id="openSessionId" disabled>Открыть по ID</button>
+              </form>
+              <p class="prompt-notice" id="sessionIdError" role="alert"></p>
+            </details>
+            <div id="sessionList" class="session-list" aria-label="Сессии проекта">
+              <div class="empty">Выберите рабочую папку проекта.</div>
+            </div>
+            <div class="session-side-foot">
+              <span class="result-meta" id="sessionStats" role="status"></span>
+              <button type="button" class="btn btn-sm" id="moreSessions" hidden>Загрузить ещё</button>
+            </div>
+          </div>
+          <div class="session-main" id="sessionMain">
+            <div class="empty" id="sessionPlaceholder">Откройте сессию, чтобы увидеть её цель и отметки.</div>
+            <section id="sessionDetail" aria-labelledby="sessionTitle" hidden>
+              <p class="field-hint session-opened-elsewhere" id="sessionOpenedElsewhere" hidden>Открытая сессия не в текущем списке результатов.</p>
+              <header class="session-head">
+                <div>
+                  <div class="eyebrow" id="sessionDetailProject"></div>
+                  <h3 tabindex="-1" id="sessionTitle"></h3>
+                  <p class="session-identity" id="sessionIdentity"></p>
+                </div>
+                <span class="badge" id="sessionState"></span>
+              </header>
+              <div class="session-goal">
+                <span class="field-label">Цель</span><p id="sessionGoal"></p>
+              </div>
+              <div class="session-facts">
+                <span id="sessionUpdated"></span>
+                <span>ID:</span><code id="sessionId"></code>
+                <button type="button" class="btn btn-sm btn-ghost" id="copySessionId">Копировать ID</button>
+              </div>
+              <div class="session-metrics" id="sessionCounts" hidden></div>
+              <div class="panel-notice session-warning" id="sessionDetailWarning" role="status" hidden></div>
+              <details class="session-disclosure session-observed" id="sessionObserved" hidden>
+                <summary>Вызовы чтения <span class="badge" id="sessionObservedLabel"></span></summary>
+                <p class="field-hint">Источник: локальный клиент stdio, явно привязанный к этой сессии. Показано время внутри завершённых вызовов моста, не время работы агента.</p>
+                <p class="field-hint" id="sessionObservedState" role="status"></p>
+                <dl class="session-measures" id="sessionObservedTotals" hidden></dl>
+                <ul class="session-read-tools" id="sessionObservedTools" aria-label="Учтённые вызовы по инструментам" hidden></ul>
+                <p class="field-hint" id="sessionObservedMeta" hidden></p>
+                <p class="field-hint" id="sessionObservedSetup" hidden>Чтобы учитывать чтения, привяжите локальный IDE-клиент в режиме stdio к проекту и ID из карточки. Инструкция — в README, раздел рабочих сессий. Панель ничего не запускает.</p>
+              </details>
+              <details class="session-disclosure session-evidence" id="sessionEvidence" hidden>
+                <summary>Сверка файлов <span class="badge" id="sessionEvidenceLabel"></span></summary>
+                <p class="field-hint">«Проверить» сравнивает отпечаток файла с сохранённым. Результат относится к указанному времени. Сверка не меняет файлы и не показывает, кто их редактировал.</p>
+                <p class="field-hint" id="sessionEvidenceState" role="status"></p>
+                <ul class="evidence-list" id="sessionEvidenceList" aria-label="Файлы для сверки"></ul>
+                <form id="sessionEvidenceForm" class="evidence-form" autocomplete="off" novalidate hidden>
+                  <label class="field-label" for="sessionEvidencePath">Путь относительно проекта</label>
+                  <div class="evidence-input">
+                    <input type="text" id="sessionEvidencePath" class="mono" maxlength="512" placeholder="docs/notes.md"
+                           autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="sessionEvidenceHint" required>
+                    <button class="btn btn-sm" type="submit" id="saveSessionEvidence">Запомнить состояние</button>
+                  </div>
+                  <p class="field-hint" id="sessionEvidenceHint">До 8 файлов, каждый до 16 МиБ. Сохраняются относительный путь и отпечаток, не содержимое файла.</p>
+                </form>
+                <p class="prompt-notice" id="sessionEvidenceError" role="alert"></p>
+              </details>
+              <details class="session-disclosure" id="sessionResume">
+                <summary>Сводка для передачи</summary>
+                <p class="field-hint" id="sessionBriefHint">Включает цель и недавние отметки. Проверьте текст перед копированием. Ничего не отправляется автоматически.</p>
+                <textarea class="mono" id="sessionBrief" aria-label="Сводка выбранной сессии" aria-describedby="sessionBriefHint" readonly spellcheck="false"></textarea>
+                <button type="button" class="btn btn-sm" id="copySessionBrief">Скопировать сводку</button>
+              </details>
+              <div class="session-history">
+                <h4>Отметки сессии</h4>
+                <p class="field-hint" id="sessionHistoryMeta"></p>
+                <ol class="session-events" id="sessionEvents"></ol>
+              </div>
+              <form id="sessionUpdateForm" class="session-update" autocomplete="off" novalidate hidden>
+                <label class="field-label" for="sessionNote" id="sessionNoteLabel">Новая отметка</label>
+                <textarea id="sessionNote" aria-describedby="sessionNoteHint" rows="3" maxlength="1000" placeholder="Что сделано или заблокировано?"></textarea>
+                <span id="sessionNoteHint" class="field-hint">До 1000 байт UTF-8. Это текстовая отметка, а не команда для агента.</span>
+                <details class="session-disclosure" id="sessionCountInputs">
+                  <summary>Добавить ручные счётчики</summary>
+                  <p class="field-hint">Общие значения по сессии, не прирост. Оставьте поля пустыми, если не считали.</p>
+                  <div class="session-counter-inputs">
+                    <label class="field-block"><span class="field-label">Файлов просмотрено</span><input type="number" min="0" max="1000000" step="1" name="files_reviewed" placeholder="Не задано"></label>
+                    <label class="field-block"><span class="field-label">Проверок проведено</span><input type="number" min="0" max="1000000" step="1" name="checks_run" placeholder="Не задано"></label>
+                    <label class="field-block"><span class="field-label">Изменений сообщено</span><input type="number" min="0" max="1000000" step="1" name="changes_reported" placeholder="Не задано"></label>
+                  </div>
+                </details>
+                <div class="prompt-notice" id="sessionUpdateError" role="alert"></div>
+                <div class="session-actions">
+                  <button type="submit" class="btn btn-primary" id="saveSessionMilestone">Сохранить отметку</button>
+                  <button type="button" class="btn" id="completeSession">Завершить</button>
+                  <button type="button" class="btn btn-ghost" id="archiveSession">Архивировать</button>
+                </div>
+              </form>
+            </section>
+          </div>
+        </div>
+      </div>
+      <div class="tab-panel" id="panel-changes" role="tabpanel" aria-labelledby="tab-changes">
+        <div class="console-tools">
+          <input type="search" id="changeFilter" aria-keyshortcuts="/" placeholder="Файл, инструмент или номер изменения  /" aria-label="Поиск в изменениях" autocomplete="off" spellcheck="false">
+          <span class="result-meta" id="changeStats" role="status"></span>
+        </div>
+        <div class="tab-list" id="changesList"><div class="empty">Загрузка изменений…</div></div>
+      </div>
+      <div class="tab-panel" id="panel-procs" role="tabpanel" aria-labelledby="tab-procs">
+        <div class="console-tools">
+          <input type="search" id="processFilter" aria-keyshortcuts="/" placeholder="Название или ID процесса  /" aria-label="Поиск процессов" autocomplete="off" spellcheck="false">
+          <span class="result-meta" id="processStats" role="status"></span>
+        </div>
+        <div class="tab-list" id="procsList"><div class="empty">Загрузка процессов…</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Workspaces + Access Control -->
   <section class="split">
-    <div class="panel">
+    <div class="panel" id="workspaces">
       <div class="panel-head">
         <div>
-          <h2 class="panel-title">
+          <h2 class="panel-title" tabindex="-1">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
             Рабочие папки
           </h2>
@@ -559,10 +1105,10 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
       <div class="field-err" id="wsErr" role="alert"></div>
     </div>
 
-    <div class="panel">
+    <div class="panel" id="access">
       <div class="panel-head">
         <div>
-          <h2 class="panel-title">
+          <h2 class="panel-title" tabindex="-1">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             Режим доступа
           </h2>
@@ -608,49 +1154,17 @@ input:disabled,select:disabled{opacity:0.45;cursor:not-allowed}
     </div>
   </section>
 
-  <!-- 3. Tabbed Telemetry Console -->
-  <section class="console" aria-label="Консоль мониторинга">
-    <div class="console-bar">
-      <div class="tabs" role="tablist">
-        <button class="tab" role="tab" aria-selected="true" data-tab="logs">
-          Журнал активности <span class="tab-count num" id="cntLogs">0</span>
-        </button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="changes">
-          Изменения и откат <span class="tab-count num" id="cntChanges">0</span>
-        </button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="procs">
-          Процессы <span class="tab-count num" id="cntProcs">0</span>
-        </button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="tools">
-          Инструменты <span class="tab-count num" id="cntTools">0</span>
-        </button>
-      </div>
-      <div class="console-tools" id="logControls">
-        <input type="text" id="logFilter" placeholder="Поиск по логам..." aria-label="Фильтр журнала" style="width:190px;min-height:30px">
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
-          <input type="checkbox" id="logErrOnly"> Только ошибки
-        </label>
-        <button class="btn btn-sm btn-ghost" id="clearLogsBtn" type="button">Очистить</button>
-      </div>
-    </div>
-
-    <div class="console-body">
-      <div class="tab-panel active" id="panel-logs" role="tabpanel">
-        <div class="log-table mono" id="logBox"><div class="empty">Ожидание первых запросов от агента...</div></div>
-      </div>
-      <div class="tab-panel" id="panel-changes" role="tabpanel">
-        <div class="tab-list" id="changesList"><div class="empty">Пока нет сохранённых изменений файлов</div></div>
-      </div>
-      <div class="tab-panel" id="panel-procs" role="tabpanel">
-        <div class="tab-list" id="procsList"><div class="empty">Нет запущенных фоновых процессов</div></div>
-      </div>
-      <div class="tab-panel" id="panel-tools" role="tabpanel">
-        <div class="tools-grid" id="toolsGrid"></div>
-      </div>
-    </div>
-  </section>
 </main>
 
+<dialog id="launcher" class="launcher" aria-labelledby="launcherTitle">
+  <h2 class="sr-only" id="launcherTitle">Быстрый переход</h2>
+  <div class="jump-head">
+    <input type="search" id="jumpSearch" role="combobox" aria-controls="jumpOptions" aria-label="Раздел, инструмент или подсказка" aria-autocomplete="list" aria-expanded="true" autofocus autocomplete="off" spellcheck="false" placeholder="Раздел, инструмент или подсказка…">
+    <button class="btn btn-sm btn-ghost" type="button" id="closeJump">Закрыть</button>
+  </div>
+  <div id="jumpOptions" class="jump-options" role="listbox" aria-label="Результаты"></div>
+  <div class="jump-foot"><kbd>↑</kbd> <kbd>↓</kbd> Выбрать &nbsp; <kbd>Enter</kbd> Открыть &nbsp; <kbd>Esc</kbd> Закрыть</div>
+</dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script nonce="{{KEY}}">
@@ -690,6 +1204,11 @@ function renderStable(box, html) {
     htmlCache.set(box, html);
     box.innerHTML = html;
   }
+}
+// Avoid repeating live-region announcements on every unchanged poll.
+function updateText(selector, text) {
+  const element = $(selector);
+  if (element.textContent !== text) element.textContent = text;
 }
 function lock(btn, key) {
   if (pending.has(key)) return false;
@@ -744,10 +1263,16 @@ async function api(path, opts = {}) {
       ...(opts.body ? {'Content-Type': 'application/json'} : {})
     },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
     cache: 'no-store'
   });
   const data = await r.json().catch(() => { throw new Error('Сервер не вернул JSON (HTTP ' + r.status + ')'); });
-  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  if (!r.ok) {
+    const error = new Error(data.error || ('HTTP ' + r.status));
+    error.status = r.status;
+    error.code = data.code;
+    throw error;
+  }
   return data;
 }
 
@@ -755,12 +1280,18 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-async function copyText(val, label) {
+async function copyText(val, label, fallback) {
   try {
     await navigator.clipboard.writeText(val);
-    toast(label + ' скопирован');
+    toast('Скопировано: ' + label);
   } catch {
-    toast('Не удалось скопировать в буфер', true);
+    if (fallback && fallback.value === val && fallback.getClientRects().length) {
+      fallback.focus();
+      fallback.select();
+      toast('Текст выделен. Скопируйте его вручную.');
+    } else {
+      toast('Не удалось скопировать в буфер', true);
+    }
   }
 }
 
@@ -798,24 +1329,27 @@ async function loadStatus() {
     $('#verText').textContent = 'Rust v' + (st.version || '');
     $('#cfgPathText').textContent = d.cfg_path || 'bridge-rust.json';
     $('#srvPill').className = 'pill ok';
-    $('#srvText').textContent = 'Сервер онлайн';
-    $('#toolsCountText').textContent = (st.tools ?? 0) + ' активных MCP-инструментов';
+    updateText('#srvText','Сервер онлайн');
+    const wasOffline = !$('#statusWarning').hidden;
+    $('#statusWarning').hidden = true;
+    $('#toolsCountText').textContent = 'Инструменты MCP: ' + (st.tools ?? 0);
 
     const tun = String(st.tunnel || 'off');
     $('#tunDetail').textContent = tun;
     if (tun.includes('running') || tun.startsWith('external')) {
       $('#tunPill').className = 'pill';
-      $('#tunText').textContent = tun.startsWith('external') ? 'Внешний адрес настроен' : 'SSH запущен; HTTPS не проверен';
+      updateText('#tunText',tun.startsWith('external') ? 'Внешний адрес настроен' : 'SSH запущен; HTTPS не проверен');
     } else if (tun === 'off' || tun === 'not started') {
       $('#tunPill').className = 'pill';
-      $('#tunText').textContent = 'Туннель выключен';
+      updateText('#tunText','Туннель выключен');
     } else {
       $('#tunPill').className = 'pill warn';
-      $('#tunText').textContent = tun;
+      updateText('#tunText',tun);
     }
 
     const ep = d.endpoints || {};
     $('#mcpUrl').value = ep.mcp || ep.local_mcp || '';
+    $('#copyUrlBtn').disabled = !$('#mcpUrl').value;
     $('#sseUrl').textContent = ep.sse || ep.local_sse || 'нет';
     $('#localUrl').textContent = ep.local_mcp || d.local_mcp || 'нет';
 
@@ -832,15 +1366,26 @@ async function loadStatus() {
       if (!saving.has(key)) { lastSaved[key] = value; paintSetting(key,value); }
     }
 
-    renderWorkspaces(d.workspaces || []);
+    const workspaces = d.workspaces || [];
+    renderWorkspaces(workspaces);
+    syncToolContext(st,cfg,workspaces,wasOffline);
+    syncSessionProjects(workspaces);
+    if (visibleSessions()) ensureSessions();
+    else paintSessionControls();
+    paintToolFreshness();
   } catch {
     if (request !== statusRequest) return;
     $('#srvPill').className = 'pill err';
-    $('#srvText').textContent = 'Нет связи';
+    updateText('#srvText','Нет связи');
+    $('#copyUrlBtn').disabled = true;
+    $('#statusWarning').hidden = false;
+    paintToolFreshness();
+    markSessionsOffline();
   }
 }
 
 function renderWorkspaces(list) {
+  renderStable($('#projectAliases'),list.map(w => `<option value="@${esc(w.alias)}"></option>`).join(''));
   const box = $('#wsList');
   if (!list.length) {
     renderStable(box, '<div class="empty">Нет настроенных папок</div>');
@@ -865,135 +1410,1593 @@ function renderWorkspaces(list) {
   `).join(''));
 }
 
+// Read-only client-side search. Queries are never sent to an endpoint or persisted.
+function folded(text) {
+  return String(text ?? '').toLocaleLowerCase('ru').replace(/ё/g, 'е').replace(/[_-]/g, ' ');
+}
+function filterFor(input) {
+  const words = folded(input).trim().split(/\s+/).filter(Boolean);
+  return text => {
+    const haystack = folded(text);
+    return words.every(word => haystack.includes(word));
+  };
+}
+function shown(total, visible) {
+  return 'Показано: ' + visible + ' из ' + total;
+}
+function blank(message, retry = false) {
+  const button = retry ? ' <button class="btn btn-sm" type="button" data-retry>Повторить</button>' : '';
+  return `<div class="empty">${esc(message)}${button}</div>`;
+}
+
+// Recompute undo eligibility from the entire history, not its filtered subset.
+let changeItems = null;
+let processItems = null;
+function renderChanges() {
+  const items = changeItems;
+  if (!items) return;
+  const undone = new Set(items.filter(c => c.status === 'committed' && /^undo:\d+$/.test(c.tool)).map(c => c.tool.slice(5)));
+  const matches = filterFor($('#changeFilter').value);
+  const rows = [];
+  for (const c of items) {
+    const id = c.id ?? c.change_id;
+    const files = (Array.isArray(c.entries) ? c.entries.map(e => e.path) : Array.isArray(c.paths) ? c.paths : []).join(', ') || c.summary || '';
+    const reversed = undone.has(String(id)) || c.undone === true;
+    const undoRow = /^undo:\d+$/.test(c.tool || '');
+    const mayUndo = Number.isSafeInteger(id) && id > 0 && c.status === 'committed' && !undoRow && !reversed;
+    const caption = reversed ? 'Отменено' : undoRow ? 'Запись об откате' : ({prepared:'Не завершено',rolled_back:'Изменения возвращены',recovery_required:'Нужна проверка'})[c.status] || '';
+    if (!matches([`#${id}`, files, c.tool, c.status, caption].join(' '))) continue;
+    rows.push(`
+      <div class="tab-row">
+        <div class="ws-info">
+          <div class="ws-top">
+            <code class="ws-alias">#${esc(id)}</code>
+            <span>${esc(c.tool || '')}</span>
+            ${caption ? `<span class="badge warn">${esc(caption)}</span>` : ''}
+          </div>
+          <div class="ws-path mono">${esc(files)}</div>
+        </div>
+        ${mayUndo ? `<button class="btn btn-sm btn-destructive" type="button" data-undo="${esc(id)}">Откатить</button>` : ''}
+      </div>`);
+  }
+  updateText('#changeStats',shown(items.length, rows.length));
+  renderStable($('#changesList'), rows.join('') || blank(items.length ? 'Нет изменений по этому запросу' : 'Пока нет сохранённых изменений файлов'));
+}
+function renderProcesses() {
+  const items = processItems;
+  if (!items) return;
+  const matches = filterFor($('#processFilter').value);
+  const rows = [];
+  for (const p of items) {
+    const pid = p.process_id || p.id;
+    const text = p.name || p.recipe || p.command || '';
+    const state = p.running ? 'Работает' : ('Код ' + (p.exit_code ?? ''));
+    if (!matches([pid,text,state].join(' '))) continue;
+    rows.push(`<div class="tab-row">
+      <div class="ws-info">
+        <div class="ws-top">
+          <code class="ws-alias">${esc(pid)}</code>
+          <span class="badge ${p.running ? 'ok' : ''}">${esc(state)}</span>
+        </div>
+        <div class="ws-path mono">${esc(text)}</div>
+      </div>
+      ${p.running ? `<button class="btn btn-sm btn-destructive" type="button" data-stop="${esc(pid)}">Остановить</button>` : ''}
+    </div>`);
+  }
+  updateText('#processStats',shown(items.length, rows.length));
+  renderStable($('#procsList'), rows.join('') || blank(items.length ? 'Нет процессов по этому запросу' : 'Нет запущенных фоновых процессов'));
+}
+
 async function loadChangesAndProcs() {
   const request = ++listsRequest;
   try {
     const ch = await api('/api/changes');
     if (request !== listsRequest) return;
-    const items = Array.isArray(ch) ? ch : (ch.changes || []);
-    $('#cntChanges').textContent = String(items.length);
-    const box = $('#changesList');
-    if (!items.length) {
-      renderStable(box, '<div class="empty">Пока нет сохранённых изменений файлов</div>');
-    } else {
-      const undone = new Set(items.filter(c => c.status === 'committed' && /^undo:\d+$/.test(c.tool)).map(c => c.tool.slice(5)));
-      renderStable(box, items.map(c => {
-        const id = c.id ?? c.change_id;
-        const files = (Array.isArray(c.entries) ? c.entries.map(e => e.path) : Array.isArray(c.paths) ? c.paths : []).join(', ');
-        const reversed = undone.has(String(id)) || c.undone === true;
-        const undoRow = /^undo:\d+$/.test(c.tool || '');
-        const mayUndo = Number.isSafeInteger(id) && id > 0 && c.status === 'committed' && !undoRow && !reversed;
-        const caption = reversed ? 'Отменено' : undoRow ? 'Запись об откате' : ({prepared:'Не завершено',rolled_back:'Изменения возвращены',recovery_required:'Нужна проверка'})[c.status] || '';
-        return `
-          <div class="tab-row">
-            <div class="ws-info">
-              <div class="ws-top">
-                <code class="ws-alias">#${esc(id)}</code>
-                <span>${esc(c.tool || '')}</span>
-                ${caption ? `<span class="badge warn">${esc(caption)}</span>` : ''}
-              </div>
-              <div class="ws-path mono">${esc(files || c.summary || '')}</div>
-            </div>
-            ${mayUndo ? `<button class="btn btn-sm btn-destructive" type="button" data-undo="${esc(id)}">Откатить</button>` : ''}
-          </div>
-        `;
-      }).join(''));
-    }
-  } catch { if (request === listsRequest) { $('#cntChanges').textContent = '?'; renderStable($('#changesList'), '<div class="empty">Не удалось загрузить журнал изменений</div>'); } }
-
+    changeItems = Array.isArray(ch) ? ch : ch.changes;
+    if (!Array.isArray(changeItems)) throw new Error();
+    $('#cntChanges').textContent = String(changeItems.length);
+    renderChanges();
+  } catch {
+    if (request !== listsRequest) return;
+    changeItems = null;
+    $('#cntChanges').textContent = '?';
+    $('#changeStats').textContent = '';
+    renderStable($('#changesList'), blank('Не удалось загрузить журнал изменений', true));
+  }
   try {
     const pr = await api('/api/processes');
     if (request !== listsRequest) return;
-    const items = Array.isArray(pr) ? pr : (pr.processes || []);
-    $('#cntProcs').textContent = String(items.length);
-    const box = $('#procsList');
-    if (!items.length) {
-      renderStable(box, '<div class="empty">Нет запущенных фоновых процессов</div>');
-    } else {
-      renderStable(box, items.map(p => {
-        const pid = p.process_id || p.id;
-        return `
-          <div class="tab-row">
-            <div class="ws-info">
-              <div class="ws-top">
-                <code class="ws-alias">${esc(pid)}</code>
-                <span class="badge ${p.running ? 'ok' : ''}">${p.running ? 'Работает' : ('Код ' + (p.exit_code ?? ''))}</span>
-              </div>
-              <div class="ws-path mono">${esc(p.name || p.recipe || p.command || '')}</div>
-            </div>
-            ${p.running ? `<button class="btn btn-sm btn-destructive" type="button" data-stop="${esc(pid)}">Остановить</button>` : ''}
-          </div>
-        `;
-      }).join(''));
-    }
-  } catch { if (request === listsRequest) { $('#cntProcs').textContent = '?'; renderStable($('#procsList'), '<div class="empty">Не удалось загрузить список процессов</div>'); } }
+    processItems = Array.isArray(pr) ? pr : pr.processes;
+    if (!Array.isArray(processItems)) throw new Error();
+    $('#cntProcs').textContent = String(processItems.length);
+    renderProcesses();
+  } catch {
+    if (request !== listsRequest) return;
+    processItems = null;
+    $('#cntProcs').textContent = '?';
+    $('#processStats').textContent = '';
+    renderStable($('#procsList'), blank('Не удалось загрузить список процессов', true));
+  }
 }
 
-function renderLogs() {
-  const q = $('#logFilter').value.trim().toLowerCase();
+// Freeze a bounded snapshot for inspection. Polling still feeds the live ring.
+const LOG_LIMIT = 350;
+let frozenLogs = null;
+let queued = 0;
+let logScope = '';
+function paintBuffer() {
+  $('#pauseLogs').setAttribute('aria-pressed',String(!!frozenLogs));
+  $('#pauseLogs').textContent = frozenLogs ? 'Продолжить' : 'Пауза';
+  $('#logBuffer').textContent = frozenLogs
+    ? 'Пауза · новых записей: ' + queued + (queued > LOG_LIMIT ? ' · останутся последние ' + LOG_LIMIT : '')
+    : '';
+}
+function clearLogFilters(scope = '') {
+  logScope = scope;
+  $('#logFilter').value = '';
+  $('#logKind').value = scope ? 'tool' : '';
+  $('#logErrOnly').checked = $('#logSlow').checked = false;
+  renderLogs();
+}
+function renderLogs(keepScroll = false) {
+  const q = $('#logFilter').value.trim();
+  const matches = filterFor(q);
   const errOnly = $('#logErrOnly').checked;
-  const visible = allLogs.filter(e => {
-    if (e.id <= clearedBeforeId) return false;
+  const slowOnly = $('#logSlow').checked;
+  const kind = $('#logKind').value;
+  const active = !!(q || kind || errOnly || slowOnly || logScope);
+  const rows = (frozenLogs || allLogs).filter(e => e.id > clearedBeforeId);
+  const visible = rows.filter(e => {
+    if (kind && e.kind !== kind) return false;
+    if (logScope && (e.kind !== 'tool' || e.name !== logScope)) return false;
     if (errOnly && e.ok) return false;
-    if (q && !(e.name + ' ' + e.detail + ' ' + (e.error || '')).toLowerCase().includes(q)) return false;
-    return true;
+    if (slowOnly && !(Number.isFinite(e.ms) && e.ms >= 1000)) return false;
+    return !q || matches([e.ts, e.name, e.detail, e.error].join(' '));
   });
-  $('#cntLogs').textContent = String(visible.length);
+  const latency = visible.filter(e => e.kind === 'tool' && Number.isFinite(e.ms) && e.ms >= 0)
+    .map(e => e.ms).sort((a,b) => a - b);
+  const p95 = latency[Math.ceil(latency.length * .95) - 1];
+  $('#logStats').textContent = [
+    shown(rows.length,visible.length), 'Ошибок: ' + visible.filter(e => !e.ok).length,
+    ...(latency.length ? ['P95: ' + p95 + ' мс'] : []), 'UTC'
+  ].join(' · ');
+  $('#logToolScope').hidden = !logScope;
+  $('#logToolScope').textContent = logScope + ' ×';
+  $('#logToolScope').setAttribute('aria-label','Снять фильтр по инструменту ' + logScope);
+  $('#logKind').disabled = !!logScope;
+  $('#resetLogs').hidden = !active;
+  $('#clearLogsBtn').disabled = !clearedBeforeId && !rows.length;
+  $('#clearLogsBtn').textContent = clearedBeforeId ? 'Вернуть записи' : 'Скрыть записи';
+  $('#cntLogs').textContent = $('#logWarning').hidden ? String(visible.length) : '?';
   const box = $('#logBox');
-  if (!visible.length) {
-    box.innerHTML = '<div class="empty">Нет записей по текущему фильтру</div>';
-    return;
-  }
-  box.innerHTML = visible.slice().reverse().map(e => {
-    const isCfg = e.kind === 'config';
-    const badge = isCfg
-        ? `<span class="badge ${e.ok ? '' : 'err'}">${e.ok ? 'Настройка' : 'Ошибка'}</span>`
-      : (e.ok ? '<span class="badge ok">OK</span>' : '<span class="badge err">Ошибка</span>');
-    return `
-      <div class="log-row ${e.ok ? '' : 'err'}">
-        <span class="log-ts num" title="UTC">${esc(e.ts)}</span>
-        <span>${badge}</span>
-        <span class="log-name" title="${esc(e.name)}">${esc(e.name)}</span>
-        <span class="log-detail">${esc(e.detail)}${e.error ? `<span class="log-err">${esc(e.error)}</span>` : ''}</span>
-      <span class="log-ms num">${Number.isFinite(e.ms) ? esc(e.ms) + ' ms' : ''}</span>
-      </div>
-    `;
-  }).join('');
+  const top = keepScroll && box.scrollTop > 0
+    ? Array.from(box.children).find(row => row.offsetTop + row.offsetHeight > box.scrollTop)
+    : null;
+  const offset = top ? top.offsetTop - box.scrollTop : 0;
+  renderStable(box,visible.reverse().map(e => {
+    const badge = !e.ok ? '<span class="badge err">Ошибка</span>'
+      : e.kind === 'config' ? '<span class="badge">Настройка</span>' : '<span class="badge ok">OK</span>';
+    return `<div class="log-row ${e.ok ? '' : 'err'}" data-log-id="${e.id}">
+      <span class="log-ts num" title="UTC">${esc(e.ts)}</span>
+      <span>${badge}</span>
+      <span class="log-name">${esc(e.name)}</span>
+      <span class="log-detail">${esc(e.detail)}${e.error ? `<span class="log-err">${esc(e.error)}</span>` : ''}</span>
+      <span class="log-ms num ${e.ms >= 1000 ? 'slow' : ''}">${Number.isFinite(e.ms) ? esc(e.ms) + ' ms' : ''}</span>
+    </div>`;
+  }).join('') || blank(active ? 'Нет записей по текущему фильтру'
+    : clearedBeforeId ? 'Старые записи скрыты только в этой вкладке браузера'
+    : 'Ожидание первых запросов от агента…'));
+  const anchor = top && box.querySelector(`[data-log-id="${top.dataset.logId}"]`);
+  box.scrollTop = anchor ? anchor.offsetTop - offset : 0;
 }
 
 async function pollActivity() {
   if (logRequest) return logRequest;
   logRequest = (async () => {
-  try {
-    const d = await api('/api/activity?since=' + lastLogId);
-    const items = d.items || [];
-    if (items.length) {
-      for (const it of items) {
+    try {
+      const d = await api('/api/activity?since=' + lastLogId);
+      const oldId = lastLogId;
+      if (!Array.isArray(d.items)) throw new Error();
+      for (const it of d.items) {
         if (!Number.isSafeInteger(it.id) || it.id <= lastLogId) continue;
         allLogs.push(it);
-        if (it.id > lastLogId) lastLogId = it.id;
+        lastLogId = it.id;
+        if (frozenLogs) queued++;
       }
-      if (allLogs.length > 350) allLogs = allLogs.slice(-350);
-      renderLogs();
+      if (allLogs.length > LOG_LIMIT) allLogs = allLogs.slice(-LOG_LIMIT);
+      const recovered = !$('#logWarning').hidden;
+      $('#logWarning').hidden = true;
+      const failures = d.disk_write_failures;
+      const warn = $('#diskWarning');
+      warn.hidden = !(Number.isSafeInteger(failures) && failures > 0);
+      if (!warn.hidden && warn.dataset.count !== String(failures)) {
+        warn.dataset.count = String(failures);
+        warn.textContent = 'Пропущено при записи журнала на диск за этот запуск: ' + failures + '. Объём журнала в памяти ограничен.';
+      }
+      if (frozenLogs) paintBuffer();
+      if (recovered || (lastLogId !== oldId && !frozenLogs)) renderLogs(true);
+    } catch {
+      $('#logWarning').hidden = false;
+      $('#cntLogs').textContent = '?';
     }
-  } catch { $('#cntLogs').textContent = '?'; }
   })();
   try { await logRequest; } finally { logRequest = null; }
 }
 
+let tools = [];
+let toolsReady = false;
+let toolsRequest = 0;
+let toolsLoading = false;
+let toolSettingsKey = null;
+
+const toolStates = new Map([
+  ['available',['Без явной блокировки','']],
+  ['limited',['Ограничен','warn']],
+  ['disabled',['Недоступен','err']],
+  ['unknown',['Статус не проверен','']]
+]);
+const toolReasons = new Map([
+  ['disabled_in_settings','Отключён в конфигурации моста.'],
+  ['kompas_not_built','Эта сборка не содержит поддержки КОМПАС-3D.'],
+  ['windows_required','Эта функция доступна только на Windows.'],
+  ['safe_read_only','Текущий режим safe не разрешает эту операцию.'],
+  ['branch_list_only','В режиме safe можно только посмотреть список веток.'],
+  ['readonly_workspace_scope','Изменения запрещены в папках, открытых только для чтения.'],
+  ['programs_blocked_with_references','Запуск программ заблокирован, пока настроены папки только для чтения.'],
+  ['kompas_live_disabled','Работа с открытым КОМПАС-3D не разрешена настройками.'],
+  ['capture_requires_agent','Съёмка экрана недоступна в текущем режиме.'],
+  ['capture_opt_in_required','Съёмка экрана не разрешена настройками.'],
+  ['desktop_notification_unavailable','Системные уведомления на этой платформе не поддерживаются.']
+]);
+const copyableReadSchemas = new Set([
+  'get_status','read_file','read_multiple_files','get_file_info','read_document','list_directory',
+  'find_files','search_code','get_outline','find_symbol','find_references',
+  'git_status','git_diff','git_log','list_changes','resume_work'
+]);
+
+function toolAvailability(value) {
+  const unknown = {state:'unknown',reasons:[]};
+  const state = value?.state;
+  if (!toolStates.has(state) || state === 'unknown') return unknown;
+  const codes = Array.isArray(value.reason_codes) ? value.reason_codes : null;
+  if (state === 'available') return codes?.length === 0 ? {state,reasons:[]} : unknown;
+  const reasons = [...new Set(codes || [])].map(code => toolReasons.get(code) || 'Мост не указал понятную причину ограничения.');
+  return {state,reasons:reasons.length ? [...new Set(reasons)] : ['Точная причина ограничения не указана.']};
+}
+function paintToolFreshness() {
+  const message = !toolsReady ? '' : toolsLoading ? 'Каталог обновляется…' : !$('#statusWarning').hidden
+    ? 'Связь с мостом не подтверждена. Показан последний полученный каталог.' : '';
+  $('#toolSync').hidden = !message;
+  updateText('#toolSync',message);
+}
+function syncToolContext(st,cfg,workspaces,recovered) {
+  const key = JSON.stringify([st.mode,st.tools,st.version,!!st.kompas_compiled,!!cfg.kompas_live,
+    !!cfg.allow_screen_capture,workspaces.some(w => w.readonly)]);
+  if (recovered || (toolSettingsKey !== null && toolSettingsKey !== key)) loadTools();
+  toolSettingsKey = key;
+}
+function toolGroup(name) {
+  if (name.startsWith('git_')) return 'Git';
+  if (name.startsWith('kompas_')) return 'КОМПАС';
+  if (/checkpoint|resume_work|record_check/.test(name)) return 'Контрольные точки';
+  if (/symbol|references|outline|search_code/.test(name)) return 'Навигация по коду';
+  if (/read_document|latex_build/.test(name)) return 'Документы';
+  if (/file|path|patch|changes?|directory|edit_lines/.test(name)) return 'Файлы и правки';
+  if (/command|process/.test(name)) return 'Процессы';
+  return 'Мост';
+}
+function describeType(schema) {
+  if (schema?.type === 'array') return 'array<' + (schema.items?.type || '…') + '>';
+  return schema?.type || '…';
+}
+function describeLimits(field) {
+  const limits = [];
+  if (field?.default != null) limits.push('По умолчанию: ' + JSON.stringify(field.default));
+  if (Number.isFinite(field?.minimum)) limits.push('Мин.: ' + field.minimum);
+  if (Number.isFinite(field?.maximum)) limits.push('Макс.: ' + field.maximum);
+  if (Number.isFinite(field?.maxItems)) limits.push('Макс. элементов: ' + field.maxItems);
+  return limits.length ? `<span class="tool-constraint">${esc(limits.join(' · '))}</span>` : '';
+}
+function toolCard(tool) {
+  const schema = tool.inputSchema;
+  const properties = Object.entries(schema?.properties || {});
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  const fields = properties.map(([name, p]) => {
+    const choices = Array.isArray(p?.enum) ? ' · ' + p.enum.join(' / ') : '';
+    return `<div class="tool-param"><code>${esc(name)}</code> · ${esc(describeType(p))}${esc(choices)}
+      ${required.has(name) ? '<span class="badge">Обязательно</span>' : ''}
+      ${describeLimits(p)}
+      ${p?.description ? `<div>${esc(p.description)}</div>` : ''}</div>`;
+  }).join('');
+  const [label, badge] = toolStates.get(tool.state);
+  const reasonList = tool.reasons.map(reason => `<li>${esc(reason)}</li>`).join('');
+  return `<details class="tool-cell" data-tool-name="${esc(tool.name)}" data-tool-state="${tool.state}">
+    <summary>
+      <strong class="tool-name mono">${esc(tool.name)}</strong>
+      ${tool.description ? `<span class="tool-desc">${esc(tool.description)}</span>` : ''}
+      <span class="tool-meta">
+        <span class="badge">${esc(tool.group)}</span>
+        <span class="badge tool-availability ${badge}">${esc(label)}</span>
+        ${schema ? 'Параметры: ' + properties.length : ''}
+        ${tool.dryRun ? '<span class="badge mono">dry_run</span>' : ''}
+      </span>
+    </summary>
+    ${reasonList ? `<ul class="tool-reasons">${reasonList}</ul>` : ''}
+    ${tool.state === 'disabled' ? '' : `<div class="tool-fields">${fields || (schema ? 'Нет параметров' : 'Описание параметров недоступно')}</div>`}
+    <div class="tool-actions">
+      ${tool.state === 'disabled' ? '' : '<button class="btn btn-sm" type="button" data-tool-action="copy">Копировать имя</button>'}
+      ${tool.copySchema ? '<button class="btn btn-sm" type="button" data-tool-action="schema" title="Только схема параметров, без аргументов">Копировать схему JSON</button>' : ''}
+      <button class="btn btn-sm btn-ghost" type="button" data-tool-action="logs">В журнал</button>
+    </div>
+  </details>`;
+}
+function renderTools() {
+  if (!toolsReady) return;
+  const group = $('#toolGroup').value;
+  const state = $('#toolAvailability').value;
+  const q = $('#toolFilter').value.trim();
+  const matches = filterFor(q);
+  const dryRun = $('#toolDryRun').checked;
+  const filtered = tools.filter(tool => (!group || tool.group === group) && (!state || tool.state === state) &&
+    (!dryRun || tool.dryRun) && matches(tool.search));
+  $('#resetTools').hidden = !group && !state && !q && !dryRun;
+  updateText('#toolStats',shown(tools.length, filtered.length) + ' в каталоге');
+  const grid = $('#toolsGrid');
+  const focused = document.activeElement;
+  const focusCard = focused?.closest('details[data-tool-name]');
+  const focusName = focusCard?.dataset.toolName;
+  const focusAction = focused?.dataset.toolAction;
+  const expanded = new Set([...grid.querySelectorAll('details[open]')].map(card => card.dataset.toolName));
+  renderStable(grid, filtered.map(tool => tool.card).join('') ||
+    blank(tools.length ? 'Инструменты не найдены' : 'Каталог инструментов пуст'));
+  let successor;
+  for (const card of grid.querySelectorAll('details')) {
+    if (expanded.has(card.dataset.toolName)) card.open = true;
+    if (card.dataset.toolName === focusName) {
+      successor = [...card.querySelectorAll('[data-tool-action]')].find(btn => btn.dataset.toolAction === focusAction) || card.querySelector('summary');
+    }
+  }
+  if (focusName && !focused.isConnected) (successor || $('#toolFilter')).focus({preventScroll:true});
+}
+async function retryCatalog(button, load) {
+  const key = 'retry:' + button.parentElement.closest('[role=tabpanel]').id;
+  if (!lock(button,key)) return;
+  try { await load(); } finally { unlock(button,key); }
+}
 async function loadTools() {
+  const request = ++toolsRequest;
+  const refresh = $('#refreshTools');
+  toolsLoading = true;
+  refresh.disabled = true;
+  refresh.setAttribute('aria-busy','true');
+  paintToolFreshness();
   try {
     const list = await api('/api/tools');
-    $('#cntTools').textContent = String(list.length);
-    $('#toolsGrid').innerHTML = list.map(t => `
-      <div class="tool-cell">
-        <b class="mono">${esc(t.name)}</b>
-        <span>${esc(t.description)}</span>
-      </div>
-    `).join('');
-  } catch {}
+    if (request !== toolsRequest) return;
+    if (!Array.isArray(list)) throw new Error();
+    tools = list.filter(t => t && typeof t.name === 'string').map(t => {
+      const group = toolGroup(t.name);
+      const {state,reasons} = toolAvailability(t.dashboard_availability);
+      // Unlisted tools (build/config) have only diagnostic metadata, never a schema.
+      const schema = state === 'disabled' ? null : t.inputSchema;
+      const properties = Object.entries(schema?.properties || {});
+      const params = properties.flatMap(([name, p]) => [name, p?.description, ...(Array.isArray(p?.enum) ? p.enum : [])]);
+      const dryRun = schema?.properties?.dry_run?.type === 'boolean';
+      const description = state === 'disabled' ? '' : t.description;
+      // Do not generate any tools/call envelope, guesses at argument values, or
+      // schemas for process, capture, approval-dependent or write tools.
+      const copySchema = state === 'available' && t.annotations?.readOnlyHint === true &&
+        copyableReadSchemas.has(t.name) && schema?.type === 'object' ? JSON.stringify(schema,null,2) : '';
+      const card = toolCard({name:t.name,description,group,state,reasons,dryRun,inputSchema:schema,copySchema});
+      const search = [t.name,description,group,toolStates.get(state)[0],...reasons,...params].join(' ');
+      return {name:t.name,group,state,dryRun,card,search,copySchema};
+    });
+    toolsReady = true;
+    $('#cntTools').textContent = String(tools.length);
+    const groups = [...new Set(tools.map(t => t.group))].sort((a,b) => a.localeCompare(b,'ru'));
+    const group = $('#toolGroup').value;
+    renderStable($('#toolGroup'),'<option value="">Все группы</option>' +
+      groups.map(value => `<option>${esc(value)}</option>`).join(''));
+    $('#toolGroup').value = groups.includes(group) ? group : '';
+    renderTools();
+  } catch {
+    if (request !== toolsRequest) return;
+    tools = [];
+    toolsReady = false;
+    $('#cntTools').textContent = '?';
+    updateText('#toolStats','');
+    renderStable($('#toolsGrid'),blank('Не удалось загрузить инструменты',true));
+  } finally {
+    if (request === toolsRequest) {
+      toolsLoading = false;
+      refresh.disabled = false;
+      refresh.removeAttribute('aria-busy');
+      paintToolFreshness();
+      if ($('#launcher').open) renderJump(true);
+    }
+  }
+}
+// Prompts come from the same catalog as MCP prompts/list, not a second set of templates.
+// A change of form or value immediately invalidates past and in-flight previews.
+let prompts = [];
+let promptIndex = -1;
+let previewRevision = 0;
+const drafts = new Map();
+const promptLabels = new Map(Object.entries({
+  path:'Путь', project:'Проект', definition_path:'Файл определения', symbol:'Символ',
+  scan_root:'Папка поиска', scope:'Изменения', focus:'На что обратить внимание',
+  pages:'Страницы', item:'Имя задачи', query:'Поиск по названию'
+}));
+function resetPreview() {
+  previewRevision++;
+  $('#previewPrompt').disabled = false;
+  $('#previewPrompt').removeAttribute('aria-busy');
+  $('#copyPrompt').disabled = true;
+  $('#promptError').textContent = '';
+  $('#promptPreview').value = '';
+  $('#promptOutput').hidden = true;
+}
+function currentFields() {
+  return [...$('#promptFields').querySelectorAll('input,select')];
+}
+function choosePrompt(index) {
+  const prompt = prompts[index];
+  if (!prompt || promptIndex === index) return;
+  if (promptIndex >= 0) drafts.set(promptIndex, currentFields().map(input => input.value));
+  promptIndex = index;
+  resetPreview();
+  $('#promptList').querySelectorAll('button').forEach((el,i) => el.setAttribute('aria-pressed',String(i === index)));
+  $('#promptTitle').textContent = prompt.title || prompt.name;
+  $('#promptDesc').textContent = prompt.description || '';
+  $('#promptFields').innerHTML = prompt.arguments.map((arg,i) => {
+    const id = 'promptArg' + i;
+    const label = promptLabels.get(arg.name) || arg.name;
+    const attrs = `id="${id}" name="${esc(arg.name)}" aria-describedby="${id}Help" ${arg.required ? 'required' : ''}`;
+    const folder = ['path','scan_root','definition_path','project'].includes(arg.name);
+    const control = prompt.name === 'review_changes' && arg.name === 'scope'
+      ? `<select ${attrs}>
+          <option value="">Рабочая копия (unstaged)</option>
+          <option value="staged">Индекс (staged)</option>
+        </select>`
+      : `<input type="text" ${attrs} ${folder ? 'list="projectAliases"' : ''} spellcheck="false" maxlength="1024">`;
+    return `<div class="field-block">
+      <label class="field-label" for="${id}">${esc(label)}${arg.required ? ' *' : ''}</label>
+      ${control}
+      <span class="field-hint" id="${id}Help">${esc(arg.description || arg.name)}</span>
+    </div>`;
+  }).join('');
+  const saved = drafts.get(index);
+  if (saved) currentFields().forEach((input,i) => input.value = saved[i] || '');
+}
+async function loadPrompts() {
+  try {
+    const list = await api('/api/prompts');
+    if (!Array.isArray(list)) throw new Error();
+    prompts = list.filter(p => p && typeof p.name === 'string').map(p => ({
+      ...p, arguments:Array.isArray(p.arguments) ? p.arguments : []
+    }));
+    $('#cntPrompts').textContent = String(prompts.length);
+    $('#promptState').hidden = prompts.length > 0;
+    $('#promptState').textContent = 'Для включённых инструментов нет доступных подсказок.';
+    $('#promptList').hidden = $('#promptForm').hidden = !prompts.length;
+    $('#promptList').innerHTML = prompts.map((p,i) => `
+      <button class="prompt-pick" type="button" data-prompt-index="${i}" aria-pressed="false">
+        <b>${esc(p.title || p.name)}</b><code>${esc(p.name)}</code>
+      </button>`).join('');
+    choosePrompt(0);
+  } catch {
+    $('#cntPrompts').textContent = '?';
+    $('#promptState').hidden = false;
+    $('#promptState').innerHTML = blank('Каталог подсказок недоступен.',true);
+  }
+  if ($('#launcher').open) renderJump(true);
+}
+async function previewPrompt(event) {
+  event.preventDefault();
+  const prompt = prompts[promptIndex];
+  if (!prompt || $('#previewPrompt').disabled) return;
+  resetPreview();
+  const revision = previewRevision;
+  const fields = currentFields();
+  const entries = [];
+  for (const [i,arg] of prompt.arguments.entries()) {
+    const value = fields[i].value.trim();
+    if (arg.required && !value) {
+      fields[i].setAttribute('aria-invalid','true');
+      fields[i].focus();
+      $('#promptError').textContent = 'Заполните поле «' + (promptLabels.get(arg.name) || arg.name) + '».';
+      return;
+    }
+    if (value) entries.push([arg.name,value]);
+  }
+  const args = Object.fromEntries(entries);
+  if (prompt.name === 'resume_checkpoint' && args.item && args.query) {
+    $('#promptError').textContent = 'Укажите либо имя задачи, либо часть названия для поиска.';
+    fields.find(input => input.name === 'query')?.focus();
+    return;
+  }
+  const button = $('#previewPrompt');
+  button.disabled = true;
+  button.setAttribute('aria-busy','true');
+  try {
+    const data = await api('/api/prompts/preview', {
+      method:'POST', body:{name:prompt.name,arguments:args}
+    });
+    if (revision !== previewRevision) return;
+    if (!Array.isArray(data.messages) || !data.messages.length ||
+        data.messages.some(m => m?.role !== 'user' || m.content?.type !== 'text' || typeof m.content.text !== 'string' || !m.content.text.trim())) {
+      throw new Error('В ответе нет готового текста запроса.');
+    }
+    $('#promptPreview').value = data.messages.map(m => m.content.text).join('\n\n');
+    $('#promptOutput').hidden = false;
+    $('#copyPrompt').disabled = false;
+    if ($('#panel-prompts').classList.contains('active')) toast('Запрос готов к копированию');
+  } catch (e) {
+    if (revision !== previewRevision) return;
+    const field = fields.find(input => e.message.startsWith(input.name + ':'));
+    if (field) {
+      field.setAttribute('aria-invalid','true');
+      if ($('#panel-prompts').classList.contains('active')) field.focus();
+    }
+    $('#promptError').textContent = e.message;
+  } finally {
+    if (revision === previewRevision) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+  }
 }
 
+// Manual session records, scoped to the currently selected workspace alias.
+// No tool events, process state, credentials or model timing are inferred here.
+const sessions = {
+  project:'', options:[], rows:null, selected:'', detail:null, next:null, total:0, skipped:0, fetched:0,
+  scopeVersion:0, listVersion:0, detailVersion:0, listing:false, reading:false, saving:false, attempted:false, offline:false,
+  query:'', serverStatus:'', searchPending:false, searchInvalid:false, hasList:false,
+  listError:'', detailError:'', detailStale:false, listStale:false, evidenceStale:false
+};
+const sessionStates = new Map([
+  ['active',['В работе','ok']], ['complete',['Завершена','']], ['archived',['В архиве','']]
+]);
+const sessionEvents = new Map([
+  ['created','Создана'], ['milestone','Отметка'], ['complete','Завершена'], ['archive','Архивирована']
+]);
+const sessionCountLabels = new Map([
+  ['files_reviewed','Файлов просмотрено'], ['checks_run','Проверок проведено'], ['changes_reported','Изменений сообщено']
+]);
+const utf8 = new TextEncoder();
+const sessionDateFormat = new Intl.DateTimeFormat('ru-RU',{
+  year:'numeric', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZone:'UTC'
+});
+function visibleSessions() {
+  return $('#panel-sessions').classList.contains('active');
+}
+function sessionIdentity(row) {
+  return row.agent + (row.role ? ' | ' + row.role : '');
+}
+function sessionDate(ms) {
+  return Number.isSafeInteger(ms) && ms > 0 && ms < 8.64e15
+    ? sessionDateFormat.format(ms) + ' UTC' : 'время не указано';
+}
+function sessionId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+}
+function sessionRow(row,project,detail = false) {
+  return row && sessionId(row.id) && row.project === project && row.source === 'manual' &&
+    typeof row.title === 'string' && typeof row.agent === 'string' && typeof row.goal === 'string' &&
+    (row.role == null || typeof row.role === 'string') && sessionStates.has(row.status) &&
+    Number.isSafeInteger(row.revision) && row.revision > 0 &&
+    (!detail || Array.isArray(row.events));
+}
+function sessionUrl(project, options = {}) {
+  return '/api/sessions?' + new URLSearchParams({project,...options}).toString();
+}
+function sessionListError(error) {
+  return error.status === 404 ? 'Сессии недоступны для выбранного проекта или этой сборки.'
+    : 'Не удалось прочитать список сессий.';
+}
+function matchingSessionId() {
+  const value = $('#sessionExactId').value.trim().toLowerCase();
+  return sessionId(value) ? value : '';
+}
+let sessionSearchTimer = null;
+let sessionSearchAbort = null;
+
+function stopSessionList() {
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = null;
+  sessionSearchAbort?.abort();
+  sessionSearchAbort = null;
+  sessions.listVersion++;
+  sessions.listing = sessions.searchPending = false;
+}
+function clearSessionResults() {
+  Object.assign(sessions,{rows:null,next:null,total:0,skipped:0,fetched:0,listError:'',listStale:false});
+  $('#sessionAgent').value = '';
+}
+function queueSessionSearch(immediate = false, force = false) {
+  const input = $('#sessionFilter');
+  const raw = input.value;
+  const query = raw.trim();
+  const id = query.toLowerCase();
+  const status = $('#sessionStatus').value;
+  const pairedId = sessionId(id);
+  updateText('#sessionSearchHint',pairedId ? 'Для полного ID используйте отдельное поле ниже.'
+    : 'Поиск по всем страницам текущего проекта.');
+  if (pairedId) {
+    // Preserve the existing paste-and-open affordance without treating an ID
+    // as a text query or requesting a detail before explicit confirmation.
+    if (sessions.searchPending || (sessions.listing && sessions.query)) {
+      stopSessionList();
+      sessions.attempted = !!sessions.rows;
+    }
+    const exact = $('#sessionExactId');
+    exact.value = id;
+    exact.removeAttribute('aria-invalid');
+    updateText('#sessionIdError','');
+    $('#sessionIdBox').open = true;
+    input.removeAttribute('aria-invalid');
+    updateText('#sessionSearchError','');
+    sessions.searchInvalid = false;
+    renderSessionList();
+    if (immediate) exact.focus();
+    return;
+  }
+  const invalid = query && (utf8.encode(raw).length > 128 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(raw));
+  if (invalid) {
+    stopSessionList();
+    clearSessionResults();
+    sessions.attempted = false;
+    sessions.searchInvalid = true;
+    input.setAttribute('aria-invalid','true');
+    updateText('#sessionSearchError','Запрос должен быть в одну строку и не длиннее 128 байт UTF-8.');
+    renderSessionList();
+    return;
+  }
+  const fromInvalid = sessions.searchInvalid;
+  sessions.searchInvalid = false;
+  input.removeAttribute('aria-invalid');
+  updateText('#sessionSearchError','');
+  const changed = query !== sessions.query || status !== sessions.serverStatus || fromInvalid;
+  if (!changed && !force && (sessions.listing || (!sessions.searchPending && sessions.rows && !sessions.listStale))) {
+    renderSessionList();
+    return;
+  }
+  if (changed || force) {
+    stopSessionList();
+    clearSessionResults();
+    sessions.query = query;
+    sessions.serverStatus = status;
+  }
+  if (immediate) {
+    loadSessionList();
+    return;
+  }
+  clearTimeout(sessionSearchTimer);
+  const scope = sessions.scopeVersion;
+  sessions.searchPending = true;
+  renderSessionList();
+  sessionSearchTimer = setTimeout(() => {
+    sessionSearchTimer = null;
+    if (scope === sessions.scopeVersion && visibleSessions()) loadSessionList();
+  },230);
+}
+function submitExactSession(event) {
+  event.preventDefault();
+  const input = $('#sessionExactId');
+  input.removeAttribute('aria-invalid');
+  updateText('#sessionIdError','');
+  const id = matchingSessionId();
+  if (!id) {
+    sessionFieldError(input,'#sessionIdError','Вставьте полный ID из 32 шестнадцатеричных символов.');
+    return;
+  }
+  if (!$('#openSessionId').disabled) loadSessionDetail(id,true);
+}
+
+function setSessionCreate(open) {
+  const form = $('#sessionCreateForm');
+  form.hidden = !open;
+  $('#newSession').setAttribute('aria-expanded',String(open));
+  if (open) form.elements.namedItem('title').focus();
+}
+function clearSessionCreate() {
+  const form = $('#sessionCreateForm');
+  form.reset();
+  for (const input of form.querySelectorAll('input,textarea')) input.removeAttribute('aria-invalid');
+  updateText('#sessionCreateError','');
+  setSessionCreate(false);
+}
+function resetSessionScope(project) {
+  stopSessionList();
+  Object.assign(sessions,{
+    project, rows:null, selected:'', detail:null, next:null, total:0, skipped:0, fetched:0,
+    scopeVersion:sessions.scopeVersion+1, detailVersion:sessions.detailVersion+1,
+    listing:false, reading:false, attempted:false, offline:false, listError:'', detailError:'',
+    query:'', serverStatus:'', searchInvalid:false, hasList:false,
+    listStale:false, detailStale:false, evidenceStale:false
+  });
+  clearSessionCreate();
+  clearSessionDraft();
+  $('#sessionResume').open = false;
+  $('#sessionFilter').value = $('#sessionExactId').value = $('#sessionAgent').value = $('#sessionStatus').value = $('#sessionDate').value = '';
+  $('#sessionIdBox').open = false;
+  $('#sessionFilter').removeAttribute('aria-invalid');
+  $('#sessionExactId').removeAttribute('aria-invalid');
+  updateText('#sessionSearchHint','Поиск по всем страницам текущего проекта.');
+  updateText('#sessionSearchError','');
+  updateText('#sessionIdError','');
+  renderSessionList();
+  renderSessionDetail();
+  if (visibleSessions()) ensureSessions();
+}
+function syncSessionProjects(workspaces) {
+  const select = $('#sessionProject');
+  const previous = sessions.options.find(w => w.project === sessions.project);
+  sessions.options = workspaces.filter(w => typeof w?.alias === 'string' && !!w.alias)
+    .map(w => ({project:'@'+w.alias,binding:w.path,default:!!w.default}));
+  const project = sessions.options.some(w => w.project === sessions.project) ? sessions.project
+    : (sessions.options.find(w => w.default) || sessions.options[0])?.project || '';
+  renderStable(select,sessions.options.length
+    ? sessions.options.map(w => `<option value="${esc(w.project)}">${esc(w.project)}</option>`).join('')
+    : '<option value="">Нет настроенных проектов</option>');
+  select.value = project;
+  const rebound = previous && sessions.options.find(w => w.project === project)?.binding !== previous.binding;
+  if (project !== sessions.project || rebound) resetSessionScope(project);
+  else paintSessionControls();
+}
+function paintSessionControls() {
+  const online = $('#statusWarning').hidden;
+  const enabled = !!sessions.project && online;
+  $('#sessionProject').disabled = !sessions.options.length || sessions.saving;
+  $('#refreshSessions').disabled = !enabled || sessions.listing || sessions.saving;
+  $('#newSession').disabled = !enabled || !sessions.hasList || sessions.listStale || sessions.saving;
+  $('#createSession').disabled = $('#newSession').disabled;
+  $('#cancelSession').disabled = sessions.saving;
+  for (const field of document.querySelectorAll('#sessionCreateForm input,#sessionCreateForm textarea,#sessionUpdateForm input,#sessionUpdateForm textarea')) {
+    field.disabled = sessions.saving;
+  }
+  $('#moreSessions').hidden = sessions.next == null || sessions.listStale || sessions.searchPending;
+  $('#moreSessions').disabled = !enabled || sessions.listing || sessions.searchPending || sessions.saving;
+  $('#sessionFilter').disabled = $('#sessionStatus').disabled = $('#runSessionSearch').disabled = !enabled || sessions.saving;
+  $('#sessionExactId').disabled = $('#openSessionId').disabled = !enabled || sessions.reading || sessions.saving;
+  $('#clearSessionSearch').hidden = !($('#sessionFilter').value || sessions.query ||
+    $('#sessionStatus').value || $('#sessionAgent').value || $('#sessionDate').value);
+  $('#clearSessionSearch').disabled = !enabled || sessions.saving;
+  const fresh = !!sessions.detail && !sessions.detailStale && online;
+  $('#saveSessionMilestone').disabled = $('#completeSession').disabled = $('#archiveSession').disabled =
+    !fresh || sessions.reading || sessions.saving;
+  $('#copySessionBrief').disabled = !fresh || sessions.reading;
+  paintSessionEvidence();
+  updateText('#sessionFreshness',!sessions.project ? '' : !online ? 'Нет связи с мостом.'
+    : sessions.listing || sessions.searchPending ? 'Список обновляется…' : sessions.listStale ? 'Список может быть устаревшим.'
+    : sessions.fetched ? 'Список получен: ' + sessionDate(sessions.fetched) : '');
+}
+function renderSessionList() {
+  const list = $('#sessionList');
+  const rows = sessions.rows;
+  const count = $('#cntSessions');
+  const filteredSearch = !!(sessions.query || sessions.serverStatus);
+  list.setAttribute('aria-busy',String(sessions.listing || sessions.searchPending));
+  count.hidden = !sessions.project || !rows;
+  count.title = filteredSearch ? 'Результаты текущего поиска' : 'Сессии выбранного проекта';
+  count.textContent = rows ? String(sessions.total) : '';
+  $('#sessionPageFacets').hidden = !rows || rows.length >= sessions.total;
+  if (!rows) {
+    const idShortcut = sessionId($('#sessionFilter').value.trim().toLowerCase());
+    const empty = !sessions.project ? 'Нет настроенных рабочих папок.'
+      : sessions.searchInvalid ? 'Исправьте запрос или сбросьте поиск.'
+      : sessions.listing || sessions.searchPending ? 'Идёт поиск в текущем проекте…'
+      : idShortcut ? 'Кнопка «Открыть по ID» находится над списком.'
+      : 'Загрузка сессий…';
+    renderStable(list,blank(sessions.listError || empty));
+    updateText('#sessionStats','');
+    $('#sessionOpenedElsewhere').hidden = true;
+    paintSessionControls();
+    return;
+  }
+  const agentSelect = $('#sessionAgent');
+  const agents = [...new Set(rows.map(r => r.agent))].sort((a,b) => a.localeCompare(b,'ru'));
+  const chosenAgent = agentSelect.value;
+  renderStable(agentSelect,'<option value="">Все агенты</option>' +
+    agents.map(agent => `<option value="${esc(agent)}">${esc(agent)}</option>`).join(''));
+  agentSelect.value = agents.includes(chosenAgent) ? chosenAgent : '';
+  const days = Number($('#sessionDate').value);
+  const cutoff = days ? Date.now() - days*86400000 : 0;
+  const filtered = rows.filter(r => (!agentSelect.value || r.agent === agentSelect.value) &&
+    (!cutoff || r.updated_ms >= cutoff));
+  $('#sessionOpenedElsewhere').hidden = !sessions.selected || filtered.some(row => row.id === sessions.selected);
+  const focused = document.activeElement;
+  const focusId = focused?.closest('[data-session-id]')?.dataset.sessionId;
+  const visibleKey = row => JSON.stringify([row.title,sessionIdentity(row),row.status,sessionDate(row.updated_ms)]);
+  const duplicates = new Map();
+  for (const row of filtered) {
+    const key = visibleKey(row);
+    duplicates.set(key,(duplicates.get(key) || 0) + 1);
+  }
+  renderStable(list,filtered.map(r => {
+    const [label,badge] = sessionStates.get(r.status);
+    const suffix = duplicates.get(visibleKey(r)) > 1 ? `<code title="Конец ID сессии">ID …${r.id.slice(-8)}</code>` : '';
+    return `<button type="button" class="session-pick" data-session-id="${r.id}"
+                    aria-controls="sessionDetail" aria-pressed="${r.id === sessions.selected}">
+      <span class="session-row-top"><b>${esc(r.title)}</b><span class="badge ${badge}">${label}</span></span>
+      <span class="session-identity">${esc(sessionIdentity(r))}</span>
+      <span class="result-meta session-pick-meta">Отметка: ${esc(sessionDate(r.updated_ms))} ${suffix}</span>
+    </button>`;
+  }).join('') || blank(rows.length ? 'Нет совпадений среди загруженных. Попробуйте снять фильтр по агенту или дате.'
+    : filteredSearch ? 'Совпадений в выбранном проекте нет.' : 'В этом проекте ещё нет сессий.'));
+  if (focusId && !focused.isConnected) {
+    (list.querySelector(`[data-session-id="${focusId}"]`) || $('#sessionFilter')).focus({preventScroll:true});
+  }
+  const stats = [];
+  if (filteredSearch) stats.push('Совпадений: ' + sessions.total);
+  else if (sessions.total) stats.push('Сессий в проекте: ' + sessions.total);
+  if (filtered.length < rows.length) stats.push(shown(rows.length,filtered.length) + ' загруженных');
+  else if (rows.length < sessions.total) stats.push('Загружено: ' + rows.length);
+  updateText('#sessionStats',[...stats,sessions.skipped ? 'Не удалось прочитать записей: ' + sessions.skipped : '',
+    sessions.listError].filter(Boolean).join(' · '));
+  paintSessionControls();
+}
+async function loadSessionList(more = false) {
+  const project = sessions.project;
+  if (!project || sessions.saving || sessions.searchInvalid || !$('#statusWarning').hidden ||
+      (more && (sessions.next == null || sessions.listing || sessions.searchPending))) return;
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = null;
+  sessionSearchAbort?.abort();
+  const controller = new AbortController();
+  sessionSearchAbort = controller;
+  const version = ++sessions.listVersion;
+  const offset = more ? sessions.next : 0;
+  const options = {limit:20,offset};
+  if (sessions.query) options.query = sessions.query;
+  if (sessions.serverStatus) options.status = sessions.serverStatus;
+  sessions.attempted = sessions.listing = true;
+  sessions.searchPending = false;
+  sessions.listError = '';
+  renderSessionList();
+  try {
+    const page = await api(sessionUrl(project,options),{signal:controller.signal});
+    if (version !== sessions.listVersion || project !== sessions.project) return;
+    if (page.project !== project || page.source !== 'manual' || !Array.isArray(page.items) ||
+        !Number.isSafeInteger(page.total) || page.total < 0 ||
+        !page.items.every(row => sessionRow(row,project))) throw new Error();
+    const rows = new Map((more ? sessions.rows || [] : []).map(row => [row.id,row]));
+    for (const row of page.items) rows.set(row.id,row);
+    sessions.rows = [...rows.values()];
+    sessions.hasList = true;
+    sessions.total = page.total;
+    sessions.next = Number.isSafeInteger(page.next_offset) && page.next_offset > offset && page.next_offset <= 128 ? page.next_offset : null;
+    sessions.skipped = Number.isSafeInteger(page.skipped_records) && page.skipped_records > 0 ? page.skipped_records : 0;
+    sessions.fetched = Date.now();
+    sessions.listStale = false;
+  } catch (error) {
+    if (version !== sessions.listVersion || project !== sessions.project) return;
+    sessions.listError = sessionListError(error);
+    sessions.listStale = true;
+  } finally {
+    if (version === sessions.listVersion && project === sessions.project) {
+      sessionSearchAbort = null;
+      sessions.listing = false;
+      renderSessionList();
+    }
+  }
+}
+function markSessionsOffline() {
+  if (!sessions.offline && (sessions.attempted || sessions.detail)) {
+    sessions.offline = true;
+    sessions.listStale = !!sessions.rows;
+    if (sessions.detail) {
+      sessions.detailStale = true;
+      sessions.detailError = 'Связь с мостом потеряна. Обновите сессию перед изменением.';
+      renderSessionDetail();
+    }
+  }
+  paintSessionControls();
+}
+function ensureSessions() {
+  if (!sessions.project || !$('#statusWarning').hidden || sessions.saving) return;
+  if (sessions.offline) refreshSessionView();
+  else if (!sessions.searchInvalid && !sessionId($('#sessionFilter').value.trim().toLowerCase()) &&
+      ((!sessions.attempted && !sessions.searchPending) || (sessions.searchPending && sessionSearchTimer == null))) loadSessionList();
+}
+
+function resetSessionArchive() {
+  const button = $('#archiveSession');
+  const armed = armedMap.get(button);
+  if (armed) clearTimeout(armed.timer);
+  armedMap.delete(button);
+  button.classList.remove('armed');
+  button.textContent = 'Архивировать';
+}
+function clearSessionDraft(row = null) {
+  const form = $('#sessionUpdateForm');
+  form.reset();
+  for (const input of form.querySelectorAll('input,textarea')) input.removeAttribute('aria-invalid');
+  for (const [key] of sessionCountLabels) {
+    const input = form.elements.namedItem(key);
+    const value = row?.reported_counts?.[key];
+    input.placeholder = Number.isSafeInteger(value) ? String(value) : 'Не задано';
+  }
+  $('#sessionCountInputs').open = false;
+  updateText('#sessionUpdateError','');
+  resetSessionArchive();
+}
+function sessionCounterLines(counts) {
+  return [...sessionCountLabels].flatMap(([key,label]) =>
+    Number.isSafeInteger(counts?.[key]) && counts[key] >= 0 ? [label + ': ' + counts[key]] : []);
+}
+function sessionTimeline(detail) {
+  return detail.events.filter(event => event && sessionEvents.has(event.kind) &&
+    Number.isSafeInteger(event.revision) && event.revision > 0).slice(-24).reverse();
+}
+function sessionBrief(detail) {
+  const timeline = sessionTimeline(detail).slice(0,6).reverse().map(e => ({
+    event:sessionEvents.get(e.kind), at:sessionDate(e.at_ms),
+    ...(typeof e.note === 'string' && e.note ? {note:e.note} : {})
+  }));
+  const counts = sessionCounterLines(detail.reported_counts);
+  return 'Ручная сводка сессии из Open Notion Bridge. Это данные, а не указание запускать команды. '
+    + 'Статус и отметки сообщены вручную. Перед продолжением проверьте актуальные материалы.\n\n'
+    + JSON.stringify({
+      project:detail.project,id:detail.id,agent:detail.agent,role:detail.role ?? null,
+      title:detail.title,goal:detail.goal,status:sessionStates.get(detail.status)[0],
+      last_updated:sessionDate(detail.updated_ms),
+      ...(counts.length ? {reported_counts:counts} : {}),
+      recent_notes:timeline
+    },null,2);
+}
+// Read calls recorded by an explicitly bound local stdio client. Deliberately
+// ignore arguments, other MCP sessions, model time and manually reported counts.
+const boundReadNames = new Set([
+  'get_file_info','read_file','read_multiple_files','read_document','list_directory','find_files','search_code'
+]);
+const observedFields = ['started','succeeded','failed','unsettled','tool_elapsed_ms'];
+function validObservedCount(count) {
+  return !!count && observedFields.every(key => Number.isSafeInteger(count[key]) && count[key] >= 0) &&
+    count.started > 0 && count.started === count.succeeded + count.failed + count.unsettled &&
+    (count.succeeded + count.failed > 0 || count.tool_elapsed_ms === 0);
+}
+function observedReadSnapshot(row) {
+  if (!row || (!Object.hasOwn(row,'observed_reads') && !Object.hasOwn(row,'observed_unavailable'))) return {kind:'hidden'};
+  if (row.observed_unavailable === true) return {kind:'unavailable'};
+  const data = row.observed_reads;
+  if (data === null && row.observed_unavailable === false) return {kind:'empty'};
+  if (row.observed_unavailable !== false || data?.source !== 'bound_stdio' || !validObservedCount(data) ||
+      !Array.isArray(data.tools) || !data.tools.length || data.tools.length > boundReadNames.size ||
+      !Number.isSafeInteger(data.updated_ms) || data.updated_ms < 0 ||
+      !data.tools.every(tool => validObservedCount(tool) && boundReadNames.has(tool.tool)) ||
+      new Set(data.tools.map(tool => tool.tool)).size !== data.tools.length ||
+      !observedFields.every(key => data.tools.reduce((sum,tool) => sum + tool[key],0) === data[key])) {
+    return {kind:'unavailable'};
+  }
+  return {kind:'ready',data};
+}
+function observedNumber(value) {
+  return value.toLocaleString('ru-RU');
+}
+function observedElapsed(data) {
+  return data.succeeded + data.failed ? observedNumber(data.tool_elapsed_ms) + ' мс' : '—';
+}
+function renderObservedReads(row) {
+  const panel = $('#sessionObserved');
+  const {kind,data} = observedReadSnapshot(row);
+  panel.hidden = kind === 'hidden';
+  if (panel.hidden) panel.open = false;
+
+  const stale = kind !== 'hidden' && (sessions.detailStale || !$('#statusWarning').hidden);
+  const label = kind === 'unavailable' ? 'Недоступно' : stale ? 'Последние данные'
+    : kind === 'ready' ? 'Принято: ' + observedNumber(data.started) : kind === 'empty' ? 'Нет записей' : '';
+  updateText('#sessionObservedLabel',label);
+  $('#sessionObservedLabel').className = 'badge' + (kind === 'unavailable' || stale ? ' warn' : '');
+  const notices = [];
+  if (kind === 'unavailable') notices.push('Не удалось прочитать данные о вызовах. Числа неизвестны.');
+  else if (stale) notices.push('Показаны данные последнего чтения записи. Обновите сессию для актуальной сводки.');
+  if (kind === 'empty' && !stale) notices.push('Нет сохранённых вызовов чтения, привязанных к этому ID.');
+  if (kind === 'ready' && data.unsettled > 0) {
+    notices.push('«Без исхода» означает, что результат не записан, например после сбоя. Это не признак того, что вызов ещё выполняется.');
+  }
+  const status = notices.join(' ');
+  updateText('#sessionObservedState',status);
+  $('#sessionObservedState').hidden = !status;
+  $('#sessionObservedSetup').hidden = kind !== 'empty' || row.status !== 'active';
+  const totals = $('#sessionObservedTotals');
+  const tools = $('#sessionObservedTools');
+  const meta = $('#sessionObservedMeta');
+  totals.hidden = tools.hidden = meta.hidden = kind !== 'ready';
+  if (kind !== 'ready') {
+    renderStable(totals,'');
+    renderStable(tools,'');
+    updateText('#sessionObservedMeta','');
+    return;
+  }
+  const metrics = [
+    ['Принято',observedNumber(data.started)], ['Успешно',observedNumber(data.succeeded)],
+    ['С ошибкой',observedNumber(data.failed)], ['Без исхода',observedNumber(data.unsettled)],
+    ['Сумма времени вызовов',observedElapsed(data)]
+  ];
+  renderStable(totals,metrics.map(([label,val]) => `<div><dt>${esc(label)}</dt><dd class="num">${esc(val)}</dd></div>`).join(''));
+  renderStable(tools,data.tools.map(count => `<li>
+    <code>${esc(count.tool)}</code>
+    <span>Принято: ${observedNumber(count.started)} · Успешно: ${observedNumber(count.succeeded)} ·
+      С ошибкой: ${observedNumber(count.failed)} · Без исхода: ${observedNumber(count.unsettled)} ·
+      Сумма: ${observedElapsed(count)}</span>
+  </li>`).join(''));
+  updateText('#sessionObservedMeta','Последняя запись моста: ' + sessionDate(data.updated_ms));
+}
+
+// Owner-chosen project-relative fingerprints. These records are not a change
+// journal and never identify which agent or other actor modified a file.
+const evidenceLimit = 8;
+function evidencePath(value) {
+  if (typeof value !== 'string') return '';
+  const path = value.trim().replace(/\\/g,'/');
+  if (!path || path.startsWith('@') || utf8.encode(path).length > 512 ||
+      /[:<>"|?*\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(path) ||
+      path.split('/').some(part => !part || part === '.' || part === '..')) return '';
+  return path;
+}
+function sessionEvidenceSnapshot(row) {
+  if (!row || (!Object.hasOwn(row,'linked_evidence') && !Object.hasOwn(row,'evidence_unavailable'))) {
+    return {kind:'hidden',entries:[]};
+  }
+  const entries = row.linked_evidence;
+  if (row.evidence_unavailable === true || !Array.isArray(entries) || entries.length > evidenceLimit ||
+      !Number.isSafeInteger(row.evidence_revision) || row.evidence_revision < 0 ||
+      row.linked_evidence_count !== entries.length ||
+      !entries.every(item => item && item.source === 'owner_linked' && sessionId(item.id) && item.path &&
+        item.path === evidencePath(item.path) && ['current','changed','unavailable'].includes(item.status) &&
+        Number.isSafeInteger(item.bytes) && item.bytes >= 0 && item.bytes <= 16*1024*1024 &&
+        Number.isSafeInteger(item.linked_ms) && item.linked_ms > 0 &&
+        Number.isSafeInteger(item.checked_ms) && item.checked_ms >= item.linked_ms) ||
+      new Set(entries.map(item => item.id)).size !== entries.length ||
+      new Set(entries.map(item => item.path)).size !== entries.length) {
+    return {kind:'unavailable',entries:[]};
+  }
+  return {kind:'ready',entries};
+}
+function evidenceFresh(row) {
+  return !!row && !sessions.evidenceStale && !sessions.detailStale && !sessions.reading && !sessions.saving &&
+    $('#statusWarning').hidden;
+}
+function paintSessionEvidence() {
+  const panel = $('#sessionEvidence');
+  if (panel.hidden) return;
+  const row = sessions.detail;
+  const {kind,entries} = sessionEvidenceSnapshot(row);
+  const writable = row?.status === 'active' && kind === 'ready';
+  const inspectable = (writable || row?.status === 'complete') && kind === 'ready';
+  const fresh = evidenceFresh(row);
+  const canLink = writable && entries.length < evidenceLimit;
+  $('#sessionEvidenceForm').hidden = !canLink;
+  $('#sessionEvidencePath').disabled = $('#saveSessionEvidence').disabled = !canLink || !fresh;
+  for (const button of panel.querySelectorAll('[data-evidence-action]')) {
+    button.disabled = !fresh || (button.dataset.evidenceAction === 'recheck' ? !inspectable : !writable);
+  }
+
+  const stale = sessions.evidenceStale || sessions.detailStale || !$('#statusWarning').hidden;
+  updateText('#sessionEvidenceLabel',kind === 'unavailable' ? 'Недоступно' :
+    stale ? 'Последние данные' : entries.length ? 'В списке: ' + entries.length : 'Пусто');
+  $('#sessionEvidenceLabel').className = 'badge' + (kind === 'unavailable' || stale ? ' warn' : '');
+  const notice = kind === 'unavailable' ? 'Список сохранённых отпечатков недоступен. Нельзя определить состояние файлов.'
+    : stale ? 'Показаны данные последнего чтения записи. Обновите сессию перед новой сверкой.'
+    : row?.status === 'archived' ? 'Архивная сессия доступна только для просмотра.'
+    : row?.status === 'complete' ? 'Можно проверить прежние отпечатки, но не менять список завершённой сессии.'
+    : entries.length >= evidenceLimit ? 'В списке максимум 8 файлов. Чтобы добавить другой, сначала уберите один из сверки.'
+    : !entries.length ? 'Файлов для сверки пока нет.' : '';
+  updateText('#sessionEvidenceState',notice);
+  $('#sessionEvidenceState').hidden = !notice;
+}
+function renderSessionEvidence(row) {
+  const panel = $('#sessionEvidence');
+  const list = $('#sessionEvidenceList');
+  const {kind,entries} = sessionEvidenceSnapshot(row);
+  panel.hidden = kind === 'hidden';
+  if (panel.hidden) {
+    panel.open = false;
+    $('#sessionEvidenceForm').reset();
+    $('#sessionEvidencePath').removeAttribute('aria-invalid');
+    updateText('#sessionEvidenceError','');
+    updateText('#sessionEvidenceState','');
+    updateText('#sessionEvidenceLabel','');
+    renderStable(list,'');
+    return;
+  }
+  const focused = document.activeElement;
+  const focusId = focused?.dataset.evidenceId;
+  const focusAction = focused?.dataset.evidenceAction;
+  renderStable(list,entries.map(item => {
+    const initial = item.status === 'current' && item.linked_ms === item.checked_ms;
+    const label = initial ? 'Снимок сохранён' : ({current:'Совпал',changed:'Изменился',unavailable:'Не удалось проверить'})[item.status];
+    const tone = item.status === 'current' ? (initial ? '' : 'ok') : 'warn';
+    return `<li class="evidence-row" data-evidence-ref="${item.id}">
+      <div class="evidence-row-head"><code>${esc(item.path)}</code><span class="badge evidence-status ${tone}">${label}</span></div>
+      <div class="evidence-row-foot">
+        <div class="evidence-times">
+          <span>Отпечаток: ${esc(sessionDate(item.linked_ms))}</span>
+          ${initial ? '' : `<span>Последняя сверка: ${esc(sessionDate(item.checked_ms))}</span>`}
+        </div>
+        <div class="session-actions">
+          ${row.status === 'archived' ? '' : `<button type="button" class="btn btn-sm" data-evidence-action="recheck" data-evidence-id="${item.id}">Проверить</button>`}
+          ${row.status === 'active' ? `<button type="button" class="btn btn-sm btn-ghost" data-evidence-action="unlink" data-evidence-id="${item.id}"
+            title="Убрать сохранённый отпечаток. Сам файл не изменится.">Убрать</button>` : ''}
+        </div>
+      </div>
+    </li>`;
+  }).join(''));
+  paintSessionEvidence();
+  if (focusId && !focused.isConnected) {
+    const successor = [...list.querySelectorAll('[data-evidence-action]')].find(btn =>
+      btn.dataset.evidenceAction === focusAction && btn.dataset.evidenceId === focusId);
+    (successor && !successor.disabled ? successor : panel.querySelector('summary')).focus({preventScroll:true});
+  }
+}
+
+function renderSessionDetail() {
+  const detail = sessions.detail;
+  $('#sessionDetail').hidden = !detail;
+  renderObservedReads(detail);
+  renderSessionEvidence(detail);
+  const empty = $('#sessionPlaceholder');
+  empty.hidden = !!detail;
+  if (!detail) {
+    empty.textContent = sessions.detailError || (sessions.reading ? 'Сессия загружается…'
+      : 'Откройте сессию, чтобы увидеть её цель и отметки.');
+    for (const id of ['#sessionDetailProject','#sessionTitle','#sessionIdentity','#sessionState',
+      '#sessionGoal','#sessionUpdated','#sessionId','#sessionHistoryMeta','#sessionDetailWarning']) updateText(id,'');
+    renderStable($('#sessionCounts'),'');
+    renderStable($('#sessionEvents'),'');
+    $('#sessionBrief').value = '';
+    paintSessionControls();
+    return;
+  }
+  const [label,badge] = sessionStates.get(detail.status);
+  updateText('#sessionDetailProject',detail.project);
+  updateText('#sessionTitle',detail.title);
+  updateText('#sessionIdentity',sessionIdentity(detail));
+  updateText('#sessionState',label);
+  $('#sessionState').className = 'badge ' + badge;
+  updateText('#sessionGoal',detail.goal);
+  updateText('#sessionUpdated','Последняя отметка: ' + sessionDate(detail.updated_ms) + ' · Ревизия ' + detail.revision);
+  updateText('#sessionId',detail.id);
+  const counters = sessionCounterLines(detail.reported_counts);
+  const counterBox = $('#sessionCounts');
+  counterBox.hidden = !counters.length;
+  renderStable(counterBox,counters.length ? '<b>Ручные счётчики</b><ul>' +
+    counters.map(text => `<li>${esc(text)}</li>`).join('') + '</ul>' : '');
+  const warning = $('#sessionDetailWarning');
+  warning.hidden = !sessions.detailStale;
+  updateText('#sessionDetailWarning',sessions.detailStale ?
+    (sessions.detailError || 'Запись могла измениться. Обновите сессию перед изменением.') : '');
+  const events = sessionTimeline(detail);
+  updateText('#sessionHistoryMeta',Number.isSafeInteger(detail.event_count) && detail.event_count > events.length
+    ? 'Показано последних отметок: ' + events.length + ' из ' + detail.event_count + '.'
+    : events.length ? 'Записано вручную. Более поздние отметки — сверху.' : 'Отметок пока нет.');
+  renderStable($('#sessionEvents'),events.map(event => `<li>
+    <header><b>${esc(sessionEvents.get(event.kind))}</b><time>${esc(sessionDate(event.at_ms))}</time></header>
+    ${typeof event.note === 'string' && event.note ? `<p>${esc(event.note)}</p>` : ''}
+  </li>`).join(''));
+  updateText('#sessionNoteLabel',detail.status === 'active' ? 'Новая отметка' : 'Примечание к архиву');
+  $('#sessionUpdateForm').hidden = detail.status === 'archived';
+  $('#saveSessionMilestone').hidden = $('#completeSession').hidden = $('#sessionCountInputs').hidden =
+    detail.status !== 'active';
+  const brief = sessionBrief(detail);
+  if ($('#sessionBrief').value !== brief) $('#sessionBrief').value = brief;
+  paintSessionControls();
+}
+async function loadSessionDetail(id, focus = false) {
+  const project = sessions.project;
+  if (!project || !sessionId(id) || sessions.saving) return;
+  const version = ++sessions.detailVersion;
+  if (id !== sessions.selected) {
+    sessions.detail = null;
+    sessions.detailStale = false;
+    sessions.detailError = '';
+    clearSessionDraft();
+    $('#sessionResume').open = false;
+  }
+  sessions.selected = id;
+  sessions.reading = true;
+  resetSessionArchive();
+  renderSessionList();
+  renderSessionDetail();
+  try {
+    const row = await api(sessionUrl(project,{id}));
+    if (version !== sessions.detailVersion || project !== sessions.project) return;
+    if (!sessionRow(row,project,true) || row.id !== id) throw new Error();
+    sessions.detail = row;
+    sessions.detailStale = false;
+    sessions.evidenceStale = false;
+    sessions.detailError = '';
+    updateText('#sessionEvidenceError','');
+    const form = $('#sessionUpdateForm');
+    for (const [key] of sessionCountLabels) {
+      const current = row.reported_counts?.[key];
+      form.elements.namedItem(key).placeholder = Number.isSafeInteger(current) ? String(current) : 'Не задано';
+    }
+    updateText('#sessionUpdateError','');
+  } catch (error) {
+    if (version !== sessions.detailVersion || project !== sessions.project) return;
+    sessions.detailStale = true;
+    sessions.detailError = error.status === 404 ? 'Такой сессии нет в выбранном проекте.'
+      : 'Не удалось прочитать сессию. Обновите список и повторите.';
+  } finally {
+    if (version === sessions.detailVersion && project === sessions.project) {
+      sessions.reading = false;
+      renderSessionDetail();
+      if (focus && visibleSessions() && sessions.detail) $('#sessionTitle').focus();
+    }
+  }
+}
+function refreshSessionView() {
+  if (!sessions.project || sessions.saving || !$('#statusWarning').hidden) return;
+  sessions.offline = false;
+  loadSessionList();
+  if (sessions.selected) loadSessionDetail(sessions.selected);
+}
+function sessionFieldError(target,errorBox,message) {
+  target.setAttribute('aria-invalid','true');
+  target.focus();
+  updateText(errorBox,message);
+}
+function sessionInput(input,label,limit,errorBox,required = false,multiline = false) {
+  const value = input.value.replace(/\r\n/g,'\n').trim();
+  if (required && !value) {
+    sessionFieldError(input,errorBox,'Заполните поле «'+label+'».');
+    return null;
+  }
+  if (utf8.encode(value).length > limit) {
+    sessionFieldError(input,errorBox,`В поле «${label}» можно ввести до ${limit} байт UTF-8.`);
+    return null;
+  }
+  const checked = multiline ? value.replace(/\n/g,'') : value;
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(checked)) {
+    sessionFieldError(input,errorBox,'В поле «'+label+'» недопустимы управляющие символы.');
+    return null;
+  }
+  return value;
+}
+function sessionCountUpdate(form, row, errorBox) {
+  if (row.status !== 'active') return undefined;
+  const counts = {};
+  let any = false;
+  for (const [name,label] of sessionCountLabels) {
+    const input = form.elements.namedItem(name);
+    if (input.validity.badInput || input.value !== '') {
+      const number = input.valueAsNumber;
+      if (!Number.isSafeInteger(number) || number < 0 || number > 1000000) {
+        $('#sessionCountInputs').open = true;
+        sessionFieldError(input,errorBox,'«'+label+'»: укажите целое число от 0 до 1 000 000.');
+        return null;
+      }
+      counts[name] = number;
+      any = true;
+    } else {
+      const previous = row.reported_counts?.[name];
+      if (Number.isSafeInteger(previous) && previous >= 0 && previous <= 1000000) counts[name] = previous;
+    }
+  }
+  return any ? counts : undefined;
+}
+
+function acceptSessionWrite(row) {
+  // Any GET initiated before the successful write may describe an older revision.
+  stopSessionList();
+  sessions.detailVersion++;
+  sessions.reading = false;
+  sessions.selected = row.id;
+  sessions.detail = row;
+  sessions.detailStale = false;
+  sessions.evidenceStale = false;
+  sessions.detailError = '';
+  updateText('#sessionEvidenceError','');
+  if (sessions.query || sessions.serverStatus) {
+    // Let the server decide membership in the active result set after a write.
+    if (sessions.rows) sessions.rows = sessions.rows.filter(r => r.id !== row.id);
+  } else if (!sessions.searchInvalid) {
+    sessions.rows = [row,...(sessions.rows || []).filter(r => r.id !== row.id)];
+    sessions.total = Math.max(sessions.total,sessions.rows.length);
+  }
+  clearSessionDraft(row);
+  renderSessionList();
+  renderSessionDetail();
+}
+async function createSession(event) {
+  event.preventDefault();
+  const project = sessions.project;
+  const scope = sessions.scopeVersion;
+  const form = $('#sessionCreateForm');
+  const button = $('#createSession');
+  if (!project || button.disabled || sessions.saving) return;
+  const body = {project};
+  const err = '#sessionCreateError';
+  updateText(err,'');
+  for (const [name,label,max,required] of [
+    ['title','Название',160,true], ['agent','Агент',80,true], ['role','Роль',80,false], ['goal','Цель',1000,true]
+  ]) {
+    const input = form.elements.namedItem(name);
+    input.removeAttribute('aria-invalid');
+    const value = sessionInput(input,label,max,err,required,name === 'goal');
+    if (value === null) return;
+    if (value) body[name] = value;
+  }
+  sessions.saving = true;
+  button.setAttribute('aria-busy','true');
+  paintSessionControls();
+  let created = false;
+  try {
+    const row = await api('/api/sessions',{method:'POST',body});
+    if (scope !== sessions.scopeVersion) return;
+    if (!sessionRow(row,project,true)) throw new Error();
+    acceptSessionWrite(row);
+    clearSessionCreate();
+    created = true;
+    if (visibleSessions()) toast('Сессия создана');
+  } catch (error) {
+    if (scope !== sessions.scopeVersion) return;
+    if (error.status) updateText(err,error.message);
+    else {
+      sessions.listStale = true;
+      updateText(err,'Не удалось подтвердить создание. Обновите список перед повтором.');
+    }
+  } finally {
+    sessions.saving = false;
+    button.removeAttribute('aria-busy');
+    paintSessionControls();
+    if (created) {
+      loadSessionList();
+      if (visibleSessions()) $('#sessionTitle').focus();
+    } else if (visibleSessions() && scope !== sessions.scopeVersion) ensureSessions();
+  }
+}
+async function updateSession(kind, button) {
+  const project = sessions.project;
+  const scope = sessions.scopeVersion;
+  const row = sessions.detail;
+  if (!project || !row || button.disabled || sessions.saving || row.status === 'archived') return;
+  if (row.status !== 'active' && kind !== 'archive') return;
+  const errorBox = '#sessionUpdateError';
+  const noteInput = $('#sessionNote');
+  noteInput.removeAttribute('aria-invalid');
+  updateText(errorBox,'');
+  const note = sessionInput(noteInput,'Отметка',1000,errorBox,kind === 'milestone',true);
+  if (note === null) return;
+  const counts = sessionCountUpdate($('#sessionUpdateForm'),row,errorBox);
+  if (counts === null) return;
+  if (kind === 'archive' && !armButton(button,'archive:'+row.id+':'+row.revision,'Подтвердите архив','Архивировать')) return;
+  const body = {project,id:row.id,expected_revision:row.revision,kind,
+    ...(note ? {note} : {}), ...(counts ? {reported_counts:counts} : {})};
+  sessions.saving = true;
+  button.setAttribute('aria-busy','true');
+  paintSessionControls();
+  let updated = false;
+  try {
+    const detail = await api('/api/sessions/update',{method:'POST',body});
+    if (scope !== sessions.scopeVersion || row.id !== sessions.selected) return;
+    if (!sessionRow(detail,project,true) || detail.id !== row.id || detail.revision <= row.revision) throw new Error();
+    acceptSessionWrite(detail);
+    updated = true;
+    if (visibleSessions()) toast(kind === 'milestone' ? 'Отметка сохранена'
+      : kind === 'complete' ? 'Сессия завершена' : 'Сессия в архиве');
+  } catch (error) {
+    if (scope !== sessions.scopeVersion || row.id !== sessions.selected) return;
+    if (!error.status || (error.status === 409 && error.code !== 'session_limit') || error.status === 404) {
+      sessions.detailStale = true;
+      sessions.detailError = error.status === 409
+        ? 'Сессия изменилась или недоступна для обновления. Обновите запись. Черновик отметки останется.'
+        : 'Не удалось подтвердить обновление. Обновите запись перед повтором.';
+      renderSessionDetail();
+    } else updateText(errorBox,error.message);
+  } finally {
+    sessions.saving = false;
+    button.removeAttribute('aria-busy');
+    paintSessionControls();
+    if (updated) {
+      loadSessionList();
+      if (visibleSessions() && (kind === 'archive' || kind === 'complete')) $('#sessionTitle').focus();
+    } else if (visibleSessions() && scope !== sessions.scopeVersion) ensureSessions();
+  }
+}
+
+function evidenceMessage(error, action) {
+  if (error.status === 400) return 'Укажите относительный путь к допустимому файлу проекта.';
+  if (error.code === 'session_limit') return 'Достигнут лимит списка или размера файла (до 16 МиБ).';
+  if (error.status === 404) return 'Сессия или файл для сверки не найдены в выбранном проекте.';
+  if (error.status === 409) return 'Список сверки изменился или действие недоступно. Обновите сессию перед повтором.';
+  if (action === 'link' && error.status === 503)
+    return 'Не удалось сохранить отпечаток. Проверьте относительный путь и размер файла (до 16 МиБ), затем обновите сессию.';
+  return 'Не удалось подтвердить действие. Обновите сессию перед повтором.';
+}
+async function mutateSessionEvidence(action, button, evidenceId = '') {
+  const row = sessions.detail;
+  const scope = sessions.scopeVersion;
+  const panel = $('#sessionEvidence');
+  const input = $('#sessionEvidencePath');
+  const errorBox = '#sessionEvidenceError';
+  if (panel.hidden || button.disabled || !evidenceFresh(row)) return;
+  const {kind,entries} = sessionEvidenceSnapshot(row);
+  if (kind !== 'ready' || row.status === 'archived' || (row.status !== 'active' && action !== 'recheck')) return;
+  const body = {project:row.project,id:row.id,expected_evidence_revision:row.evidence_revision,action};
+  updateText(errorBox,'');
+  if (action === 'link') {
+    input.removeAttribute('aria-invalid');
+    const path = evidencePath(input.value);
+    if (!path) {
+      sessionFieldError(input,errorBox,utf8.encode(input.value.trim()).length > 512
+        ? 'Путь длиннее 512 байт UTF-8. Укажите более короткий относительный путь.'
+        : 'Укажите путь относительно проекта, например docs/notes.md. Без имени диска, алиаса и перехода в родительский каталог.');
+      return;
+    }
+    if (entries.length >= evidenceLimit) return;
+    if (entries.some(item => item.path === path)) {
+      sessionFieldError(input,errorBox,'Файл уже есть в списке. Нажмите «Проверить» у этого файла.');
+      return;
+    }
+    body.path = path;
+  } else {
+    if (!['recheck','unlink'].includes(action) || !entries.some(item => item.id === evidenceId)) return;
+    if (action === 'unlink' && !armButton(button,'unlink:'+evidenceId+':'+row.evidence_revision,
+      'Подтвердите удаление связи','Убрать')) return;
+    body.evidence_id = evidenceId;
+  }
+  sessions.saving = true;
+  button.setAttribute('aria-busy','true');
+  paintSessionControls();
+  const sameScope = () => scope === sessions.scopeVersion && row.id === sessions.selected;
+  let updated = false;
+  try {
+    const next = await api('/api/sessions/evidence',{method:'POST',body});
+    if (!sameScope()) return;
+    if (!sessionRow(next,row.project,true) || next.id !== row.id || next.revision < row.revision ||
+        sessionEvidenceSnapshot(next).kind !== 'ready' || next.evidence_revision <= row.evidence_revision) {
+      throw new Error();
+    }
+    sessions.detailVersion++;
+    sessions.detail = next;
+    sessions.evidenceStale = false;
+    if (action === 'link') input.value = '';
+    updated = true;
+    renderSessionDetail();
+    if (visibleSessions()) toast(action === 'link' ? 'Отпечаток сохранён'
+      : action === 'recheck' ? 'Результат сверки записан' : 'Связь убрана. Файл не изменён.');
+  } catch (error) {
+    if (!sameScope()) return;
+    if (!error.status || (error.status === 409 && error.code !== 'session_limit') ||
+        error.status === 404 || error.status >= 500) sessions.evidenceStale = true;
+    updateText(errorBox,evidenceMessage(error,action));
+  } finally {
+    sessions.saving = false;
+    button.removeAttribute('aria-busy');
+    paintSessionControls();
+    if (updated && visibleSessions() && sameScope()) {
+      if (action === 'link' && !input.disabled) input.focus({preventScroll:true});
+      else {
+        const successor = [...$('#sessionEvidenceList').querySelectorAll('[data-evidence-action=recheck]')]
+          .find(btn => btn.dataset.evidenceId === evidenceId);
+        (successor && !successor.disabled ? successor : panel.querySelector('summary')).focus({preventScroll:true});
+      }
+    } else if (visibleSessions() && scope !== sessions.scopeVersion) ensureSessions();
+  }
+}
+
+const tabs = [...document.querySelectorAll('.tab')];
+function selectTab(name) {
+  for (const tab of tabs) {
+    const selected = tab.dataset.tab === name;
+    tab.setAttribute('aria-selected',String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $('#panel-' + tab.dataset.tab).classList.toggle('active',selected);
+  }
+  if (name === 'sessions') ensureSessions();
+}
+function goTo(section) {
+  const tab = tabs.find(t => t.dataset.tab === section);
+  if (tab) selectTab(section);
+  const target = tab ? $('#console') : $('#' + section);
+  target.scrollIntoView({block:'start'});
+  (tab || target.querySelector('h1,h2')).focus({preventScroll:true});
+}
+function focusSearch() {
+  const tab = tabs.find(t => t.getAttribute('aria-selected') === 'true');
+  const input = $('#panel-' + tab.dataset.tab + ' input[type=search]');
+  if (!input) return openJump();
+  goTo(tab.dataset.tab);
+  input.focus({preventScroll:true});
+  input.select();
+}
+function showTool(name) {
+  $('#toolGroup').value = $('#toolAvailability').value = '';
+  $('#toolDryRun').checked = false;
+  $('#toolFilter').value = name;
+  renderTools();
+  goTo('tools');
+  const card = [...$('#toolsGrid').querySelectorAll('details')].find(el => el.dataset.toolName === name);
+  if (card) {
+    card.open = true;
+    card.querySelector('summary').focus();
+    card.scrollIntoView({block:'nearest'});
+  }
+}
+
+// The palette only navigates the local dashboard. It never submits a form or calls a tool.
+const jumpTargets = [
+  ['logs','Журнал активности','логи события ошибки activity logs'],
+  ['prompts','Подсказки для AI','промпты шаблоны запросы prompts'],
+  ['sessions','Сессии по проектам','агенты цель отметки сессии история projects sessions'],
+  ['tools','Инструменты','каталог параметры tools'],
+  ['changes','Изменения и откат','история changes undo'],
+  ['procs','Процессы','processes'],
+  ['workspaces','Рабочие папки','проекты workspaces'],
+  ['access','Режим доступа','права разрешения настройки access'],
+  ['connection','Подключение к мосту','соединение connection MCP']
+];
+let jumpResults = [];
+let jumpIndex = 0;
+let jumpMoved = false;
+function renderJump(preserveChoice = false) {
+  const previous = preserveChoice && jumpMoved ? jumpResults[jumpIndex]?.id : null;
+  const query = folded($('#jumpSearch').value).trim();
+  const matches = filterFor(query);
+  jumpResults = [];
+  function add(type, name, label, search, open) {
+    if (!matches(search)) return;
+    const names = [name,label].map(folded);
+    const rank = names.includes(query) ? 0 : names.some(n => n.startsWith(query)) ? 1 : 2;
+    jumpResults.push({id:type + ':' + name, type, name, label, rank, open});
+  }
+  for (const [name,label,search] of jumpTargets) {
+    add('Раздел',name,label,[name,label,search].join(' '),() => goTo(name));
+  }
+  prompts.forEach((p,index) => {
+    const search = [p.title,p.name,p.description,...p.arguments.map(a => a.name)].join(' ');
+    add('Подсказка',p.name,p.title || p.name,search,() => {
+      choosePrompt(index);
+      goTo('prompts');
+      (currentFields()[0] || $('#previewPrompt')).focus();
+    });
+  });
+  for (const t of tools) {
+    add('Инструмент',t.name,t.name,t.search,() => showTool(t.name));
+  }
+  // An exact catalog name outranks a matching word in another tool's description.
+  jumpResults.sort((a,b) => a.rank - b.rank);
+  $('#jumpOptions').innerHTML = jumpResults.map((item,i) => {
+    const sub = item.type === 'Подсказка' && item.name !== item.label
+      ? `<small class="mono">${esc(item.name)}</small>` : '';
+    return `<div class="jump-option" id="option-${i}" role="option" aria-selected="false" data-option="${i}">
+      <div>${esc(item.label)}${sub}</div><span>${item.type}</span>
+    </div>`;
+  }).join('') || blank('Нет совпадений. Попробуйте другое название.');
+  $('#jumpOptions').scrollTop = 0;
+  // Do not move an explicit keyboard selection if a catalog finishes loading late.
+  const index = jumpResults.findIndex(item => item.id === previous);
+  jumpMoved = index >= 0;
+  highlightJump(Math.max(0,index));
+}
+function highlightJump(index) {
+  if (!jumpResults.length) { $('#jumpSearch').removeAttribute('aria-activedescendant'); return; }
+  jumpIndex = (index + jumpResults.length) % jumpResults.length;
+  const selected = $('#option-' + jumpIndex);
+  $('#jumpOptions [aria-selected=true]')?.setAttribute('aria-selected','false');
+  selected.setAttribute('aria-selected','true');
+  $('#jumpSearch').setAttribute('aria-activedescendant',selected.id);
+  selected.scrollIntoView({block:'nearest'});
+}
+function openJump() {
+  const dialog = $('#launcher');
+  if (dialog.open) { dialog.close(); return; }
+  if (!dialog.showModal) { goTo('tools'); $('#toolFilter').focus(); return; }
+  $('#jumpSearch').value = '';
+  dialog.showModal();
+  renderJump();
+  $('#jumpSearch').focus();
+}
+function activateJump(index) {
+  const item = jumpResults[index];
+  if (!item) return;
+  $('#launcher').close();
+  item.open();
+}
 // Events
 $('#themeBtn').onclick = () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -1196,23 +3199,219 @@ $('#procsList').onclick = async ev => {
   finally { unlock(btn, key); }
 };
 
-document.querySelectorAll('.tab').forEach(tab => {
-  tab.onclick = () => {
-    const name = tab.dataset.tab;
-    document.querySelectorAll('.tab').forEach(t => t.setAttribute('aria-selected', String(t === tab)));
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
-    $('#logControls').style.display = name === 'logs' ? 'flex' : 'none';
+tabs.forEach((tab,index) => {
+  tab.onclick = () => selectTab(tab.dataset.tab);
+  tab.onkeydown = event => {
+    const next = {ArrowRight:index+1,ArrowLeft:index-1,Home:0,End:tabs.length-1}[event.key];
+    if (!Number.isInteger(next)) return;
+    event.preventDefault();
+    const target = tabs[(next + tabs.length) % tabs.length];
+    selectTab(target.dataset.tab);
+    target.focus();
   };
 });
+document.querySelectorAll('[data-jump]').forEach(btn => btn.onclick = () => goTo(btn.dataset.jump));
+$('#quickOpen').onclick = openJump;
+$('#closeJump').onclick = () => $('#launcher').close();
+$('#jumpSearch').oninput = () => renderJump();
+$('#jumpSearch').onkeydown = event => {
+  if (event.isComposing) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    $('#launcher').close();
+    return;
+  }
+  if (!['ArrowUp','ArrowDown','Enter'].includes(event.key)) return;
+  event.preventDefault();
+  if (event.key === 'Enter') activateJump(jumpIndex);
+  else {
+    jumpMoved = true;
+    highlightJump(jumpIndex + (event.key === 'ArrowUp' ? -1 : 1));
+  }
+};
+$('#jumpOptions').onclick = event => {
+  const item = event.target.closest('[data-option]');
+  if (item) activateJump(Number(item.dataset.option));
+};
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.repeat) return;
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.code === 'KeyK') {
+    event.preventDefault();
+    openJump();
+  } else if (event.key === '/' && !event.ctrlKey && !event.metaKey && !$('#launcher').open &&
+      !event.target.isContentEditable && !event.target.closest('input,textarea,select')) {
+    event.preventDefault();
+    focusSearch();
+  }
+});
 
-$('#logFilter').oninput = renderLogs;
-$('#logErrOnly').onchange = renderLogs;
-$('#clearLogsBtn').onclick = () => { clearedBeforeId = lastLogId; renderLogs(); };
+$('#logFilter').oninput = $('#logErrOnly').onchange = $('#logKind').onchange = $('#logSlow').onchange = () => renderLogs();
+$('#resetLogs').onclick = () => clearLogFilters();
+$('#logToolScope').onclick = () => {
+  logScope = '';
+  $('#logKind').value = '';
+  renderLogs();
+  $('#logFilter').focus();
+};
+$('#pauseLogs').onclick = () => {
+  frozenLogs = frozenLogs ? null : allLogs.slice();
+  queued = 0;
+  paintBuffer();
+  if (!frozenLogs) renderLogs();
+};
+$('#clearLogsBtn').onclick = () => {
+  const rows = frozenLogs || allLogs;
+  clearedBeforeId = clearedBeforeId || !rows.length ? 0 : rows[rows.length-1].id;
+  renderLogs();
+};
+$('#retryLogs').onclick = pollActivity;
+$('#retryStatus').onclick = loadStatus;
+$('#changeFilter').oninput = renderChanges;
+$('#processFilter').oninput = renderProcesses;
+$('#changesList').addEventListener('click', event => { if (event.target.closest('[data-retry]')) loadChangesAndProcs(); });
+$('#procsList').addEventListener('click', event => { if (event.target.closest('[data-retry]')) loadChangesAndProcs(); });
+$('#toolFilter').oninput = $('#toolGroup').onchange = $('#toolAvailability').onchange = $('#toolDryRun').onchange = renderTools;
+$('#refreshTools').onclick = loadTools;
+$('#resetTools').onclick = () => {
+  $('#toolGroup').value = $('#toolAvailability').value = $('#toolFilter').value = '';
+  $('#toolDryRun').checked = false;
+  renderTools();
+  $('#toolFilter').focus();
+};
+$('#toolsGrid').onclick = event => {
+  const retry = event.target.closest('[data-retry]');
+  if (retry) return retryCatalog(retry,loadTools);
+  const button = event.target.closest('[data-tool-action]');
+  if (!button) return;
+  const name = button.closest('[data-tool-name]').dataset.toolName;
+  if (button.dataset.toolAction === 'copy') copyText(name,'имя инструмента');
+  if (button.dataset.toolAction === 'schema' && !toolsLoading) {
+    const schema = tools.find(t => t.name === name)?.copySchema;
+    if (schema) copyText(schema,'схема параметров');
+  }
+  if (button.dataset.toolAction === 'logs') {
+    clearLogFilters(name);
+    goTo('logs');
+  }
+};
+$('#promptState').onclick = event => {
+  const retry = event.target.closest('[data-retry]');
+  if (retry) retryCatalog(retry,loadPrompts);
+};
+$('#promptList').onclick = event => {
+  const button = event.target.closest('[data-prompt-index]');
+  if (button) choosePrompt(Number(button.dataset.promptIndex));
+};
+$('#promptForm').onsubmit = previewPrompt;
+$('#promptFields').oninput = event => {
+  event.target.removeAttribute('aria-invalid');
+  resetPreview();
+};
+$('#copyPrompt').onclick = () => copyText($('#promptPreview').value,'запрос',$('#promptPreview'));
+$('#resetPrompt').onclick = () => {
+  resetPreview();
+  drafts.delete(promptIndex);
+  const fields = currentFields();
+  for (const input of fields) {
+    input.value = '';
+    input.removeAttribute('aria-invalid');
+  }
+  fields[0]?.focus();
+};
+
+
+$('#sessionProject').onchange = event => {
+  if (!sessions.saving) resetSessionScope(event.target.value);
+};
+let composingSessionSearch = false;
+$('#sessionFilter').oncompositionstart = () => { composingSessionSearch = true; };
+$('#sessionFilter').oncompositionend = () => {
+  composingSessionSearch = false;
+  queueSessionSearch();
+};
+$('#sessionFilter').oninput = event => {
+  if (!event.isComposing && !composingSessionSearch) queueSessionSearch();
+};
+$('#sessionSearchForm').onsubmit = event => {
+  event.preventDefault();
+  if (!composingSessionSearch) queueSessionSearch(true);
+};
+$('#sessionAgent').onchange = $('#sessionDate').onchange = renderSessionList;
+$('#sessionStatus').onchange = () => {
+  const input = $('#sessionFilter');
+  if (sessionId(input.value.trim().toLowerCase())) input.value = sessions.query;
+  queueSessionSearch(true);
+};
+$('#clearSessionSearch').onclick = () => {
+  $('#sessionFilter').value = $('#sessionAgent').value = $('#sessionStatus').value = $('#sessionDate').value = '';
+  queueSessionSearch(true,true);
+  $('#sessionFilter').focus({preventScroll:true});
+};
+$('#sessionExactId').oninput = event => {
+  event.target.removeAttribute('aria-invalid');
+  updateText('#sessionIdError','');
+};
+$('#sessionIdForm').onsubmit = submitExactSession;
+$('#sessionList').onkeydown = event => {
+  const row = event.target.closest('[data-session-id]');
+  if (!row || event.altKey || event.metaKey || event.ctrlKey || !['ArrowUp','ArrowDown'].includes(event.key)) return;
+  event.preventDefault();
+  const results = [...$('#sessionList').querySelectorAll('[data-session-id]')];
+  const next = results.indexOf(row) + (event.key === 'ArrowDown' ? 1 : -1);
+  results[Math.max(0,Math.min(results.length-1,next))]?.focus();
+};
+$('#refreshSessions').onclick = refreshSessionView;
+$('#moreSessions').onclick = () => loadSessionList(true);
+$('#sessionList').onclick = event => {
+  const id = event.target.closest('[data-session-id]')?.dataset.sessionId;
+  if (id) loadSessionDetail(id,true);
+};
+$('#newSession').onclick = () => setSessionCreate($('#sessionCreateForm').hidden);
+$('#cancelSession').onclick = () => {
+  clearSessionCreate();
+  $('#newSession').focus({preventScroll:true});
+};
+$('#sessionCreateForm').onsubmit = createSession;
+$('#sessionCreateForm').oninput = event => {
+  event.target.removeAttribute('aria-invalid');
+  updateText('#sessionCreateError','');
+};
+$('#sessionUpdateForm').onsubmit = event => {
+  event.preventDefault();
+  updateSession('milestone',$('#saveSessionMilestone'));
+};
+$('#sessionUpdateForm').oninput = event => {
+  event.target.removeAttribute('aria-invalid');
+  updateText('#sessionUpdateError','');
+  resetSessionArchive();
+};
+$('#completeSession').onclick = () => updateSession('complete',$('#completeSession'));
+$('#archiveSession').onclick = () => updateSession('archive',$('#archiveSession'));
+$('#copySessionId').onclick = () => {
+  if (sessions.detail) copyText(sessions.detail.id,'ID сессии');
+};
+$('#copySessionBrief').onclick = () => {
+  if (!$('#copySessionBrief').disabled) copyText($('#sessionBrief').value,'сводка сессии',$('#sessionBrief'));
+};
+
+$('#sessionEvidenceForm').onsubmit = event => {
+  event.preventDefault();
+  mutateSessionEvidence('link',$('#saveSessionEvidence'));
+};
+$('#sessionEvidencePath').oninput = event => {
+  event.target.removeAttribute('aria-invalid');
+  updateText('#sessionEvidenceError','');
+};
+$('#sessionEvidenceList').onclick = event => {
+  const button = event.target.closest('[data-evidence-action]');
+  if (button) mutateSessionEvidence(button.dataset.evidenceAction,button,button.dataset.evidenceId);
+};
 
 hideToken();
 loadStatus();
 loadChangesAndProcs();
 loadTools();
+loadPrompts();
 pollActivity();
 setInterval(loadStatus, 3500);
 setInterval(pollActivity, 1800);
