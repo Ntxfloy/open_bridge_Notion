@@ -54,6 +54,35 @@ function decimal(x, name = 'ID') {
   check(typeof x === 'string' && /^[1-9]\d{0,31}$/.test(x), `${name}: передайте цифры строкой. Не преобразуйте длинный ID в Number.`);
   return x;
 }
+// Never rewrite body text based on UI phrases. Only the DOM reader knows their origin.
+function normalizeMessages(items, after = false) {
+  const messages = new Map();
+  for (const m of items) {
+    if (!m || typeof m !== 'object') continue;
+    const messageId = decimal(m.messageId, 'messageId');
+    const content = optText(m.content, 'Текст сообщения', 500000).slice(0, after ? 200000 : 100000);
+    if (!content && !(after && (m.stepsSummary || m.reasoning))) continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const model = role === 'assistant' && m.model ? clip(m.model, 80) : null;
+    const tsText = clip(m.tsText, 80);
+    let name = String(m.author || '').split(/[\r\n]/, 1)[0].trim();
+    for (const suffix of [tsText, content.slice(0, 24)]) {
+      const cut = suffix.length >= 4 ? name.indexOf(suffix) : -1;
+      if (cut > 0) name = name.slice(0, cut);
+    }
+    name = name.split(/(?:\d{1,2}:\d{2}|Just now|\d+\s*(?:mins?|hrs?|secs?) ago)/i, 1)[0].trim();
+    if (role === 'assistant') name = model || name.replace(/^New\s*(?=GPT[ -]?\d)/i, '');
+    const author = clip(name, 120) || (role === 'assistant' ? 'Assistant' : 'User');
+    const row = { messageId, role, author, model, content, tsText };
+    if (after) {
+      row.stepsSummary = m.stepsSummary ? String(m.stepsSummary).slice(0, 160) : null;
+      row.reasoning = m.reasoning ? String(m.reasoning).replace(/\r\n?/g, '\n').trim().slice(0, 200000) : null;
+      if (typeof m.steerId === 'string' && /^str_[a-f0-9-]{36}$/.test(m.steerId)) row.steerId = m.steerId;
+    }
+    messages.set(messageId, row);
+  }
+  return [...messages.values()];
+}
 function chatId(ws, ref) {
   if (typeof ref !== 'string' || !ref.startsWith('https://')) return decimal(ref, 'conversationId');
   let u; try { u = new URL(ref); } catch { check(false, 'Некорректная ссылка'); }
@@ -311,7 +340,7 @@ class Ledger {
     for (const a of this.all('SELECT * FROM agents')) {
       this.reindexEntity(a.ws, 'agent', a.id, a.name, [a.chat || '', a.note, a.summary, a.tags].join('\n'));
     }
-    for (const r of this.all('SELECT * FROM runs')) {
+    for (const r of this.all("SELECT * FROM runs WHERE kind!='sync' OR state!='completed'")) {
       this.reindexEntity(r.ws, 'run', r.id, r.prompt.slice(0, 120), [r.prompt, r.reasoning || '', r.answer || '', r.error || '', r.review || ''].join('\n'));
     }
     for (const rl of this.all('SELECT * FROM roles')) {
@@ -580,36 +609,82 @@ class Ledger {
     });
   }
 
-  // --- Live steering queue (send follow-up into a thinking subagent without stopping) ---
+  // A steer belongs to one run. Never adopt a stale or unbound request on a later run.
   queueSteer(ws, ref, message) {
     return this.tx(() => {
-      const a = this.agent(ws, text(ref, 'Агент', 500));
+      const target = text(ref, 'Агент', 500);
+      const requested = target.startsWith('r_') ? this.run(ws, target) : null;
+      const a = this.agent(ws, requested?.agent || target);
       const msg = text(message, 'Сообщение для steer', 12000);
-      const cur = this.one("SELECT id,state FROM runs WHERE ws=? AND agent=? AND state IN ('queued','claimed','armed','running') ORDER BY seq DESC LIMIT 1", ws, a.id);
-      const id = uuid('str'), t = this.now();
-      this.exec(`INSERT INTO steer_queue(id,ws,agent,run_id,message,state,created) VALUES(?,?,?,?,?,'pending',?)`,
-        id, ws, a.id, cur?.id || null, msg, t);
-      this.log(ws, a.id, id, 'steer_queued');
+      const cur = this.one("SELECT * FROM runs WHERE ws=? AND agent=? AND (expires IS NOT NULL OR state='check')", ws, a.id);
+      const t = this.now();
+      check(!requested || requested.id === cur?.id, 'Этот запуск уже завершён', 409);
+      check(!cur || (cur.kind === 'send' && ACTIVE.includes(cur.state) && cur.expires > t), 'Нет действующего запуска для уточнения', 409);
+      const runId = cur?.id || null;
+      const existing = this.one(`SELECT * FROM steer_queue WHERE ws=? AND agent=? AND run_id IS ? AND message=?
+        AND state IN ('pending','observed','sent','unconfirmed','queued_next_turn') ORDER BY seq DESC LIMIT 1`, ws, a.id, runId, msg);
+      const id = existing?.id || uuid('str');
+      // Keep the legacy idle-agent hold separate from live delivery. No automatic next send.
+      const notice = cur ? null : 'Нет активного запуска. Для следующего хода нужна отдельная отправка.';
+      if (!existing) {
+        this.exec(`INSERT INTO steer_queue(id,ws,agent,run_id,message,state,error,created) VALUES(?,?,?,?,?,'pending',?,?)`,
+          id, ws, a.id, runId, msg, notice, t);
+        this.log(ws, a.id, id, 'steer_queued');
+      }
       return {
-        ok: true, platform: PLATFORM, workspace: ws, steerId: id,
-        agentId: a.id, name: a.name, runId: cur?.id || null,
-        runStatus: cur?.state || 'idle', state: 'pending', createdAt: iso(t),
+        ok: true, platform: PLATFORM, workspace: ws, steerId: id, agentId: a.id, name: a.name, runId,
+        runStatus: cur?.state || 'idle', mode: !cur ? 'manual_next_turn' : cur.state === 'running' ? 'live' : 'awaiting_run',
+        state: existing?.state || 'pending', accepted: true, delivered: existing?.state === 'sent',
+        requiresSend: !cur, duplicate: !!existing, error: existing?.error || notice, createdAt: iso(existing?.created ?? t),
       };
     });
   }
-  pendingSteersFor(ws, agentId) {
-    return this.all("SELECT id,run_id,message,created FROM steer_queue WHERE ws=? AND agent=? AND state='pending' ORDER BY seq ASC LIMIT 10", ws, agentId)
-      .map(s => ({ id: s.id, runId: s.run_id, message: s.message, createdAt: iso(s.created) }));
+  steerRun(ws, b) {
+    const r = this.run(ws, text(b.id, 'runId', 64));
+    check(r.lease && r.lease === b.lease && (r.admin || null) === (b.admin || null), 'Не та вкладка или выдача задания', 403);
+    check(r.kind === 'send' && r.model === b.model && r.effort === b.effort, 'Не тот тип задания или модель', 409);
+    return r;
   }
-  ackSteer(ws, steerId, ok, error = null) {
+  pendingSteersFor(ws, r) {
+    if (r.ws !== ws || r.kind !== 'send' || r.state !== 'running' || r.expires <= this.now() || !r.user_msg) return [];
+    const chat = this.agent(ws, r.agent).chat;
+    if (!chat || chat === r.admin) return [];
+    return this.all(`SELECT id,message,created FROM steer_queue
+      WHERE ws=? AND agent=? AND run_id=? AND state='pending' ORDER BY seq LIMIT 10`, ws, r.agent, r.id)
+      .map(s => ({ id: s.id, runId: r.id, conversationId: chat, userMessageId: r.user_msg, message: s.message, createdAt: iso(s.created) }));
+  }
+  ackSteer(ws, b) {
     return this.tx(() => {
-      const s = this.one('SELECT * FROM steer_queue WHERE ws=? AND id=?', ws, text(steerId, 'steerId', 64));
-      check(s, 'Steer-сообщение не найдено', 404);
-      const t = this.now();
-      const state = ok ? 'sent' : 'failed';
-      this.exec('UPDATE steer_queue SET state=?, error=?, sent_at=? WHERE id=?', state, error ? clip(error, 500) : null, t, s.id);
+      const r = this.steerRun(ws, b);
+      const s = this.one('SELECT * FROM steer_queue WHERE ws=? AND agent=? AND run_id=? AND id=?',
+        ws, r.agent, r.id, text(b.steerId, 'steerId', 64));
+      check(s, 'Уточнение не относится к этому запуску', 404);
+      if (s.state !== 'pending') return { ok: true, steerId: s.id, state: s.state };
+      check(r.state === 'running' && r.expires > this.now(), 'Запуск уже не активен', 409);
+      check(typeof b.ok === 'boolean', 'Нужен результат подтверждения');
+      // Protocol v3 carries only a boolean and error. A legacy click-only ACK is not proof.
+      let state = b.ok ? 'observed' : 'not_delivered';
+      let error = b.ok ? null : clip(b.error || 'Уточнение не отправлено', 500);
+      if (error === 'unconfirmed') {
+        state = error; error = 'После клика новая реплика не подтверждена. Проверьте чат до повтора.';
+      } else if (error === 'queued_next_turn') {
+        state = error; error = 'В очереди следующего хода, не доставлено в текущий ход.';
+      }
+      this.exec('UPDATE steer_queue SET state=?,error=? WHERE ws=? AND id=?', state, error, ws, s.id);
       this.log(ws, s.agent, s.id, `steer_${state}`);
       return { ok: true, steerId: s.id, state };
+    });
+  }
+  steerStatus(ws, agent, run, full = false, after = []) {
+    const rows = this.all('SELECT * FROM steer_queue WHERE ws=? AND agent=? AND run_id IS ? ORDER BY seq', ws, agent, run?.id || null);
+    return rows.map(s => {
+      // Old builds left pending rows and click-only ACKs. Never replay or certify those on read.
+      const proof = s.state === 'sent' && Array.isArray(after) && after.find(m => m?.steerId === s.id && m.role === 'user' && m.content === s.message);
+      const stale = (run && !ACTIVE.includes(run.state) && ['pending','observed'].includes(s.state)) || (s.state === 'sent' && !proof);
+      const state = stale ? 'unconfirmed' : s.state;
+      return { steerId: s.id, state, delivered: !!proof, messageId: proof?.messageId || null,
+        error: stale ? 'Нет подтверждённой пользовательской реплики.' : s.error, message: full ? s.message : clip(s.message, 160),
+        createdAt: iso(s.created), sentAt: proof ? iso(s.sent_at) : null };
     });
   }
 
@@ -724,7 +799,7 @@ class Ledger {
     else if (m.turns_used >= m.max_turns) reason = `Достигнут лимит циклов миссии (${m.max_turns})`;
     else if (m.consecutive_errors >= m.max_consecutive_errors) reason = `Сработал стоппер по серии ошибок (${m.consecutive_errors})`;
     if (!reason) return null;
-    this.exec("UPDATE missions SET state='stopped', stop_reason=?, next_wake_at=NULL, updated_at=? WHERE id=?", reason, t, m.id);
+    if (!this.exec("UPDATE missions SET state='stopped', stop_reason=?, next_wake_at=NULL, updated_at=? WHERE id=? AND state='active'", reason, t, m.id).changes) return null;
     this.log(ws, null, m.id, 'mission_stopped');
     this.pushInbox(ws, { kind: 'stopper', priority: 'urgent', message: `[STOPPER] Миссия ${m.id}: ${reason}` });
     this.safeArchive(() => this.archiveMission(ws, m.id));
@@ -1165,6 +1240,9 @@ class Ledger {
       const busy = this.one("SELECT state,id FROM runs WHERE agent=? AND (expires IS NOT NULL OR state='check')", a.id);
       check(!busy, busy?.state === 'check' ? `Сначала проверьте вкладку: review ${busy?.id}` : `У этого агента уже есть активное поручение ${busy?.id}`, 409);
       const role = a.role_id ? this.one('SELECT * FROM roles WHERE id=?', a.role_id) : null;
+      // A separate, explicit send supersedes the identical idle hold, not a different prompt.
+      if (target) this.exec(`UPDATE steer_queue SET state='superseded' WHERE ws=? AND agent=?
+        AND run_id IS NULL AND state='pending' AND message=?`, ws, a.id, prompt);
       const isFirstTurn = !a.chat;
       const wirePrompt = (isFirstTurn || item.withMemories) ? this.compileFirstTurnPrompt(ws, a, role, prompt) : prompt;
       this.exec(`INSERT INTO runs(id,agent,ws,request_key,fingerprint,prompt,wire_prompt,kind,state,admin,created,updated,expires) VALUES(?,?,?,?,?,?,?,'send','queued',?,?,?,?)`,
@@ -1197,6 +1275,20 @@ class Ledger {
       return { runId: id, agentId: a.id, conversationId: a.chat, name: a.name };
     });
   }
+  // Both /done and /synced upsert the same identities and refresh FTS in the caller's transaction.
+  storeMessages(ws, a, messages) {
+    if (!messages.length) return;
+    const upsert = this.db.prepare(`INSERT INTO messages(ws,agent,chat,message_id,role,author,model,content,ts_text,synced_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ws,chat,message_id) DO UPDATE SET
+      role=excluded.role, author=excluded.author, model=excluded.model,
+      content=excluded.content, ts_text=excluded.ts_text, synced_at=excluded.synced_at`);
+    const t = this.now();
+    for (const m of messages) {
+      if (!m.content) continue;
+      upsert.run(ws, a.id, a.chat, m.messageId, m.role, m.author, m.model, m.content, m.tsText, t);
+      this.reindexEntity(ws, 'message', `${a.id}:${m.messageId}`, `${m.author} (${a.name})`, m.content);
+    }
+  }
   synced(ws, b) {
     return this.tx(() => {
       const r = this.run(ws, text(b.id, 'runId', 64));
@@ -1208,31 +1300,15 @@ class Ledger {
       if (r.state === 'completed') return { ok: true, state: 'completed', roster: this.roster(ws) };
       check(ACTIVE.includes(r.state) && r.expires > this.now(), 'Синхронизация устарела', 409);
       check(Array.isArray(b.messages) && b.messages.length <= 500, 'Ожидается массив до 500 сообщений');
-      const t = this.now();
-      const upsert = this.db.prepare(`INSERT INTO messages(ws,agent,chat,message_id,role,author,model,content,ts_text,synced_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(ws,chat,message_id) DO UPDATE SET
-          role=excluded.role, author=excluded.author, model=excluded.model,
-          content=excluded.content, ts_text=excluded.ts_text, synced_at=excluded.synced_at`);
-      let syncedCount = 0;
-      for (const m of b.messages) {
-        if (!m || typeof m !== 'object') continue;
-        const mid = String(m.messageId || '');
-        if (!/^[1-9]\d{0,31}$/.test(mid)) continue;
-        const role = m.role === 'assistant' ? 'assistant' : 'user';
-        const author = String(m.author || '').slice(0, 120).trim();
-        const model = m.model ? String(m.model).slice(0, 80).trim() : null;
-        const content = String(m.content || '').replace(/\r\n?/g, '\n').trim().slice(0, 100000);
-        const tsText = String(m.tsText || '').slice(0, 80).trim();
-        if (!content) continue;
-        upsert.run(ws, a.id, chat, mid, role, author, model, content, tsText, t);
-        this.reindexEntity(ws, 'message', `${a.id}:${mid}`, `${author || role} (${a.name})`, content);
-        syncedCount++;
-      }
-      const stored = this.all('SELECT role,content FROM messages WHERE agent=? ORDER BY seq ASC', a.id);
+      const messages = normalizeMessages(b.messages);
+      this.storeMessages(ws, a, messages);
+      const syncedCount = messages.length;
+      // seq is insertion order: /done may already have mirrored just the last reply.
+      const stored = this.all(`SELECT role,content FROM messages WHERE ws=? AND agent=? AND chat=?
+        ORDER BY length(message_id),message_id COLLATE BINARY`, ws, a.id, chat);
       const firstUser = stored.find(x => x.role === 'user');
-      const lastUser = [...stored].reverse().find(x => x.role === 'user');
-      const lastAsst = [...stored].reverse().find(x => x.role === 'assistant');
+      const lastUser = stored.findLast(x => x.role === 'user');
+      const lastAsst = stored.findLast(x => x.role === 'assistant');
       const parts = [`Синхр. сообщений: ${stored.length}`];
       if (firstUser) parts.push(`Тема: ${clip(firstUser.content, 110)}`);
       if (lastUser && lastUser !== firstUser) parts.push(`Посл. вопрос: ${clip(lastUser.content, 90)}`);
@@ -1240,6 +1316,9 @@ class Ledger {
       const summary = parts.join(' | ');
       this.exec('UPDATE agents SET summary=? WHERE id=?', summary, a.id);
       this.reindexEntity(ws, 'agent', a.id, a.name, [a.chat || '', a.note, summary, a.tags].join('\n'));
+      // Old sync runs contain snapshots of the summary. Keep history, not stale search hits.
+      this.exec(`DELETE FROM search_fts WHERE ws=? AND entity_type='run' AND entity_id IN
+        (SELECT id FROM runs WHERE ws=? AND agent=? AND kind='sync' AND state='completed')`, ws, ws, a.id);
       const answer = JSON.stringify({ syncedCount, totalStored: stored.length, title: String(b.title || '').slice(0, 200), summary });
       this.move(r, 'completed', { answer });
       return { ok: true, state: 'completed', syncedCount, totalStored: stored.length, summary, roster: this.roster(ws) };
@@ -1248,7 +1327,7 @@ class Ledger {
   transcript(ws, ref, start = 0, limit = 50) {
     const a = this.agent(ws, ref), skip = offset(start), lim = Math.min(200, Math.max(1, offset(limit)));
     const total = this.one('SELECT count(*) n FROM messages WHERE ws=? AND agent=?', ws, a.id).n;
-    const rows = this.all('SELECT message_id,role,author,model,content,ts_text,synced_at FROM messages WHERE ws=? AND agent=? ORDER BY seq ASC LIMIT ? OFFSET ?', ws, a.id, lim, skip);
+    const rows = this.all('SELECT message_id,role,author,model,content,ts_text,synced_at FROM messages WHERE ws=? AND agent=? ORDER BY length(message_id),message_id COLLATE BINARY LIMIT ? OFFSET ?', ws, a.id, lim, skip);
     return {
       platform: PLATFORM,
       workspace: ws,
@@ -1346,7 +1425,7 @@ class Ledger {
         digestParts.push(`Задача: ${clip(r.prompt, 260)}\nОтвет: ${clip(r.answer, 480)}`);
       }
       if (!lastRuns.length) {
-        const lastMsgs = this.all('SELECT role, author, content FROM messages WHERE agent=? ORDER BY seq DESC LIMIT 6', src.id).reverse();
+        const lastMsgs = this.all('SELECT role, author, content FROM messages WHERE ws=? AND agent=? ORDER BY length(message_id) DESC,message_id COLLATE BINARY DESC LIMIT 6', ws, src.id).reverse();
         for (const m of lastMsgs) {
           digestParts.push(`${m.role === 'assistant' ? (m.author || 'Assistant') : (m.author || 'User')}: ${clip(m.content, 240)}`);
         }
@@ -1399,7 +1478,12 @@ class Ledger {
   move(r, state, fields = {}) {
     const t = this.now(), data = { state, updated: t, expires: TTL[state] ? t + TTL[state] : null, ...fields };
     this.exec(`UPDATE runs SET ${Object.keys(data).map(k => k + '=?').join(',')} WHERE id=?`, ...Object.values(data), r.id);
-    if (state === 'completed' || state === 'failed' || state === 'check' || state === 'reviewed') {
+    if (r.kind === 'send' && !ACTIVE.includes(state)) {
+      this.exec(`UPDATE steer_queue SET state=CASE state WHEN 'observed' THEN 'unconfirmed' ELSE 'not_delivered' END,
+        error='Запуск завершён без подтверждённой реплики. Проверьте чат до повтора.'
+        WHERE ws=? AND agent=? AND run_id=? AND state IN ('pending','observed')`, r.ws, r.agent, r.id);
+    }
+    if ((state === 'completed' && r.kind !== 'sync') || state === 'failed' || state === 'check' || state === 'reviewed') {
       const fresh = this.one('SELECT * FROM runs WHERE id=?', r.id);
       this.reindexEntity(r.ws, 'run', r.id, fresh.prompt.slice(0, 120), [fresh.prompt, fresh.reasoning || '', fresh.answer || '', fresh.error || '', fresh.review || ''].join('\n'));
     }
@@ -1407,11 +1491,13 @@ class Ledger {
   }
   heartbeat(ws, b) {
     return this.tx(() => {
-      const r = this.run(ws, text(b.id, 'runId', 64));
-      check(r.lease && r.lease === b.lease && (r.admin || null) === (b.admin || null), 'Не та вкладка или выдача задания', 403);
-      const steers = this.pendingSteersFor(ws, r.agent);
-      if (r.state !== 'running') return { ok: true, state: r.state, active: false, steers };
+      const r = this.steerRun(ws, b);
       const t = this.now();
+      if (r.state !== 'running' || r.expires <= t) return { ok: true, state: r.state, active: false, steers: [] };
+      const steers = this.pendingSteersFor(ws, r);
+      // An idle sample can query the run but cannot renew it. Older clients
+      // omitted this flag for actual work, so keep their heartbeat contract.
+      if (b.generating === false) return { ok: true, state: r.state, active: true, deadline: iso(r.expires), steers };
       const maxEnd = r.created + MAX_RUN_MS;
       check(t < maxEnd, 'Превышен максимальный лимит выполнения задания (7 дней)', 409);
       const nextExpires = Math.min(maxEnd, t + TTL.running);
@@ -1509,40 +1595,26 @@ class Ledger {
       check(op === 'done', 'Неизвестная операция', 404);
       const reply = decimal(b.answerMessageId, 'ID ответа'), answer = text(b.answer, 'Ответ', 500000);
       const reasoning = b.reasoning ? String(b.reasoning).replace(/\r\n?/g, '\n').trim().slice(0, 500000) : null;
-      const messagesAfter = Array.isArray(b.messagesAfter) ? b.messagesAfter.slice(0, 100).map(m => ({
-        messageId: String(m?.messageId || '').slice(0, 32),
-        role: m?.role === 'user' ? 'user' : 'assistant',
-        author: String(m?.author || '').slice(0, 120),
-        model: m?.model ? String(m.model).slice(0, 80) : null,
-        stepsSummary: m?.stepsSummary ? String(m.stepsSummary).slice(0, 160) : null,
-        reasoning: m?.reasoning ? String(m.reasoning).replace(/\r\n?/g, '\n').trim().slice(0, 200000) : null,
-        content: String(m?.content || '').replace(/\r\n?/g, '\n').trim().slice(0, 200000),
-        tsText: String(m?.tsText || '').slice(0, 80),
-      })) : [];
+      const messagesAfter = normalizeMessages(Array.isArray(b.messagesAfter) ? b.messagesAfter.slice(0, 100) : [], true);
       check(user === r.user_msg && user !== reply && chat === this.agent(ws, r.agent).chat, 'Нет связи с новой репликой', 409);
       if (r.state === 'completed') { check(r.answer_msg === reply && r.answer === answer, 'Другой результат уже сохранён', 409); return { ok: true, state: r.state }; }
       check(r.state === 'running' && r.expires > this.now(), 'Результат опоздал. Проверьте чат.', 409);
       check(!this.one('SELECT 1 FROM runs WHERE ws=? AND answer_msg=?', ws, reply), 'Ответ уже использован', 409);
+      // The worker persists /done before transmission. A visible, matching user turn
+      // is the receipt, even when the earlier /steer-ack response was lost.
+      for (const m of messagesAfter) {
+        if (!m.steerId || m.role !== 'user' || m.messageId === reply || BigInt(m.messageId) <= BigInt(user)) continue;
+        const changed = this.exec(`UPDATE steer_queue SET state='sent',error=NULL,sent_at=?
+          WHERE ws=? AND agent=? AND run_id=? AND id=? AND message=? AND state IN ('pending','observed')`,
+        this.now(), ws, r.agent, r.id, m.steerId, m.content).changes;
+        if (changed) this.log(ws, r.agent, m.steerId, 'steer_sent');
+      }
+      this.storeMessages(ws, this.agent(ws, r.agent), messagesAfter);
       this.move(r, 'completed', {
         answer, answer_msg: reply,
         reasoning: reasoning || null,
         messages_after: messagesAfter.length ? JSON.stringify(messagesAfter) : null,
       });
-      // Mirror post-task messages into the transcript table so transcript is always fresh.
-      if (messagesAfter.length) {
-        const t = this.now();
-        const upsert = this.db.prepare(`INSERT INTO messages(ws,agent,chat,message_id,role,author,model,content,ts_text,synced_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(ws,chat,message_id) DO UPDATE SET
-            role=excluded.role, author=excluded.author, model=excluded.model,
-            content=excluded.content, ts_text=excluded.ts_text, synced_at=excluded.synced_at`);
-        for (const m of messagesAfter) {
-          if (/^[1-9]\d{0,31}$/.test(m.messageId) && m.content) {
-            upsert.run(ws, r.agent, chat, m.messageId, m.role, m.author, m.model, m.content, m.tsText, t);
-            this.reindexEntity(ws, 'message', `${r.agent}:${m.messageId}`, m.author || m.role, m.content);
-          }
-        }
-      }
       const a = this.one('SELECT name FROM agents WHERE id=?', r.agent);
       this.pushInbox(ws, {
         fromAgent: r.agent, fromName: a?.name || null, runId: r.id,
@@ -1626,6 +1698,7 @@ class Ledger {
       answerLength: r.answer?.length || 0,
       reasoning: full ? (r.reasoning || null) : (r.reasoning ? clip(r.reasoning, 600) : null),
       reasoningLength: r.reasoning?.length || 0,
+      steers: this.steerStatus(ws, r.agent, r, full, msgsAfter),
       messagesAfterCount: msgsAfter.length,
       messagesAfter: full ? msgsAfter : undefined,
       archivePath: this.agentArchivePath(ws, a),
@@ -1639,7 +1712,7 @@ class Ledger {
   history(ws, ref, start = 0) {
     const a = this.agent(ws, ref), skip = offset(start);
     const ids = this.all('SELECT id FROM runs WHERE agent=? ORDER BY seq DESC LIMIT 11 OFFSET ?', a.id, skip);
-    return { ...this.card(a), note: a.note, summary: a.summary, offset: skip, next: ids.length > 10 ? skip + 10 : null, history: ids.slice(0, 10).map(r => this.report(ws, r.id)) };
+    return { ...this.card(a), manualSteers: this.steerStatus(ws, a.id, null, true).filter(s => s.state === 'pending'), note: a.note, summary: a.summary, offset: skip, next: ids.length > 10 ? skip + 10 : null, history: ids.slice(0, 10).map(r => this.report(ws, r.id)) };
   }
 }
 
@@ -1682,15 +1755,10 @@ function serverFor(db, secret, onlyWs = null) {
       }
       if (req.url === '/heartbeat') return end(200, db.heartbeat(ws, b));
       if (req.url === '/steers') {
-        const r = db.run(ws, text(b.id, 'runId', 64));
-        check(r.lease && r.lease === b.lease, 'Не та выдача задания', 403);
-        return end(200, { ok: true, steers: db.pendingSteersFor(ws, r.agent) });
+        const r = db.steerRun(ws, b);
+        return end(200, { ok: true, steers: db.pendingSteersFor(ws, r) });
       }
-      if (req.url === '/steer-ack') {
-        const r = db.run(ws, text(b.id, 'runId', 64));
-        check(r.lease && r.lease === b.lease, 'Не та выдача задания', 403);
-        return end(200, db.ackSteer(ws, b.steerId, !!b.ok, b.error || null));
-      }
+      if (req.url === '/steer-ack') return end(200, db.ackSteer(ws, b));
       if (req.url === '/wake-ack') return end(200, db.wakeAck(ws, text(b.missionId, 'missionId', 64), !!b.ok, !!b.skipped));
       if (req.url === '/mission-stop') {
         const m = db.missionControl(ws, 'stop', b.reason || 'Остановлено из панели расширения');
@@ -1758,7 +1826,7 @@ const HELP = `ClickUpAgents v3 (platform: clickup, schema v3) | Node 24 | фон
   batch - | enqueue -                                           JSON stdin: [{name|agent,role?,prompt,key?,withMemories?}]
   cancel <ЗАПУСК> | review <ЗАПУСК> <CHAT_ID|-> <ЗАМЕТКА>
   doctor | capabilities                                         связь с расширением, модель/effort, слоты, platform
-  guide | selftest | browsertest
+  guide | selftest | selftest --isolated WORKSPACE | browsertest
 База: %LOCALAPPDATA%\\ClickUpAgents.sqlite (WAL + FTS5). PowerShell 5.1 UTF-8: $OutputEncoding=[Text.UTF8Encoding]::new($false).`;
 
 function guide(ws) {
@@ -1776,6 +1844,7 @@ function guide(ws) {
 
 async function main(args) {
   if (!args.length || ['help', '--help', '-h'].includes(args[0])) return console.log(HELP);
+  if (args[0] === 'selftest' && args[1] === '--isolated') return isolatedTest(decimal(args[2], 'workspace'));
   if (args[0] === 'selftest') return selftest();
   if (args[0] === 'workspaces') {
     const dbPath = process.env.CUA_DB || path.join(process.env.LOCALAPPDATA || os.homedir(), 'ClickUpAgents.sqlite');
@@ -1960,6 +2029,249 @@ async function main(args) {
   } finally { db.close(); }
 }
 
+// No filesystem state, server, pairing key, browser profile or external requests.
+async function isolatedTest(ws) {
+  const assert = require('node:assert/strict'), vm = require('node:vm');
+  let now = 1000000;
+  const db = new Ledger(':memory:', () => now, { archiveDir: null });
+  const admin = '101', chat = '9007199254740993123', cfg = { model: '6.3 Astra', effort: 'Max' };
+  try {
+    const [id] = db.queue(ws, [{ name: 'Fixture', prompt: 'Base' }], admin);
+    const job = db.take(ws, admin, cfg), receipt = { conversationId: chat, userMessageId: '80120093886980', thread: 'r/fixture' };
+    db.event(ws, 'arm', job); db.event(ws, 'started', { ...job, ...receipt });
+    const steer = db.queueSteer(ws, id, 'STEER-OK-5197');
+    assert.equal(steer.delivered, false);
+    assert.equal(db.queueSteer(ws, job.agentId, 'STEER-OK-5197').steerId, steer.steerId);
+    const poll = () => db.heartbeat(ws, job).steers;
+    assert.throws(() => db.ackSteer(ws, { ...job, lease: 'wrong', steerId: steer.steerId, ok: true }));
+    assert.equal(poll().length, 1);
+    let onPause = null;
+    const ui = vm.createContext({ URL, Date: { now: () => now }, setTimeout: (fn, ms) => {
+      now += ms; const intervene = onPause; onPause = null; intervene?.(); fn();
+    },
+      getComputedStyle: () => ({ visibility: 'visible' }) });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'extension', 'brain.js'), 'utf8'), ui);
+    const hint = vm.runInContext('jumpHint', ui), quote = `User quote: ${hint}`;
+    const fragment = { textContent: quote + hint, querySelectorAll: sel => sel.includes('aria-live')
+      ? [{ textContent: hint, closest: () => null, remove: () => { fragment.textContent = quote; } }] : [] };
+    assert.equal(ui.plain(fragment, false), quote);
+    assert.equal(ui.turnIdentity('NewGPT-6.3 Astra', null, false).role, 'assistant');
+    assert.equal(ui.turnIdentity('Gega Jojo4:10 PMGPT-6.3 Astra', null, false).author, 'Gega Jojo');
+    // A disabled Send becomes available only on input. Stop has a misleading Send tooltip.
+    let clicks = 0, acks = 0, queued = '', stopClicks = 0;
+    const visible = { isConnected: true, getClientRects: () => [1], closest: () => null,
+      getAttribute: () => null, querySelector: () => null, querySelectorAll: () => [] };
+    const stop = { ...visible, innerText: 'Stop generating response', getAttribute: k => k === 'title' ? 'Send' : null, click: () => stopClicks++ };
+    const marks = [{ id: receipt.userMessageId, thread: receipt.thread, content: job.prompt }];
+    const send = { ...visible, innerText: 'Send message', disabled: true, click() {
+      clicks++;
+      if (input.value === 'queue') queued = input.value;
+      if (clicks === 1) marks.push({ id: '80120093886989', thread: receipt.thread, content: input.value });
+      input.value = ''; send.disabled = true;
+    } };
+    const form = { ...visible, contains: el => el === input, matches: () => true,
+      querySelectorAll: sel => sel.startsWith('button') ? [stop, send] : sel.startsWith('[data-queued-message]') && queued ? [{ ...visible, innerText: queued }] : [] };
+    const input = { ...visible, tagName: 'TEXTAREA', value: '', parentElement: form, closest: s => s.startsWith('form') ? form : null,
+      focus() { ui.document.activeElement = input; }, setSelectionRange() {} };
+    Object.assign(ui, {
+      location: { href: urlFor(ws, chat) }, window: { addEventListener() {}, removeEventListener() {} },
+      document: { ...form, execCommand(cmd, _, value) {
+        assert(['insertText', 'delete'].includes(cmd)); input.value = value || ''; send.disabled = !input.value; return true;
+      } },
+      picker: () => ({ ...visible, innerText: 'Max 6.3 Astra' }), editor: () => input, markers: () => marks,
+      readTurn: (rows, i) => ({ identifiedUser: true, row: { messageId: rows[i].id, author: 'Gega Jojo', role: 'user', content: rows[i].content } }),
+      chrome: { runtime: { async sendMessage(m) {
+        const ack = db.ackSteer(ws, { ...job, ...m });
+        if (++acks === 1) throw Error('lost ACK response');
+        return ack;
+      } } },
+    });
+    const flow = ui.liveSteering(job, receipt), initial = poll();
+    await flow.process([{ ...initial[0], runId: 'other' }, { ...initial[0], conversationId: admin }]);
+    assert.equal(clicks, 0);
+    await flow.process(initial); await flow.process(initial);
+    assert.equal(clicks, 1); assert.equal(acks, 2); assert.equal(flow.confirmed.size, 1);
+    assert.equal(db.report(ws, id).steers[0].state, 'observed');
+    input.value = 'Personal draft'; db.queueSteer(ws, id, 'blocked'); await flow.process(poll());
+    assert.equal(input.value, 'Personal draft'); input.value = '';
+    send.innerText = 'Queue message'; db.queueSteer(ws, id, 'no fallback'); await flow.process(poll());
+    assert.equal(input.value, ''); assert.equal(clicks, 1); assert.equal(stopClicks, 0);
+    send.innerText = 'Send message'; db.queueSteer(ws, id, 'no echo'); await flow.process(poll());
+    db.queueSteer(ws, id, 'queue'); await flow.process(poll());
+    const guarded = async (message, expected = 'not_delivered') => {
+      const count = clicks;
+      db.queueSteer(ws, id, message); await flow.process(poll());
+      assert.equal(db.report(ws, id).steers.at(-1).state, expected);
+      assert.equal(clicks, count); assert.equal(stopClicks, 0);
+    };
+    onPause = () => { input.value = 'Edited during dispatch'; };
+    await guarded('draft race'); assert.equal(input.value, 'Edited during dispatch'); input.value = '';
+    onPause = () => { ui.location.href = urlFor(ws, admin); input.value = 'Other chat'; };
+    await guarded('navigation race'); assert.equal(input.value, 'Other chat'); ui.location.href = urlFor(ws, chat); input.value = '';
+    marks.push({ id: '80120093886991', thread: receipt.thread, content: 'A new user turn' });
+    await guarded('wrong turn'); marks.pop();
+    ui.editor = () => null; await guarded('editor disabled', 'pending'); now += 11000;
+    await flow.process(poll()); assert.equal(db.report(ws, id).steers.at(-1).state, 'not_delivered');
+    ui.editor = () => input;
+    db.queueSteer(ws, id, 'late');
+    const answer = { messageId: '80120093886990', role: 'assistant', author: 'NewGPT-6.3 Astra', model: cfg.model, content: 'BASE-86748' };
+    const done = { ...job, ...receipt, answerMessageId: answer.messageId, answer: answer.content, messagesAfter: [answer, ...flow.confirmed.values()] };
+    db.event(ws, 'done', done); db.event(ws, 'done', done);
+    const states = db.report(ws, id).steers.map(s => s.state);
+    assert.deepEqual(states.slice(0, 5), ['sent','not_delivered','not_delivered','unconfirmed','queued_next_turn']);
+    assert.equal(states.at(-1), 'not_delivered'); assert(!states.includes('pending'));
+    assert.equal(db.report(ws, id).steers[0].messageId, '80120093886989');
+    assert.equal(db.search(ws, 'STEER-OK-5197').hits.filter(h => h.type === 'message').length, 1);
+    assert.equal(poll().length, 0); assert.throws(() => db.queueSteer(ws, id, 'expired'));
+    console.log('PASS steer: guarded input, one click, ACK retry, visible receipt, draft, queue, no echo, late arrival');
+    const peek = () => db.pollInbox(ws, { watch: [id], ack: false });
+    assert.equal(peek().events.length, 1); assert.equal(peek().events[0].kind, 'done');
+    assert.equal(db.pollInbox(ws).events.length, 1); assert.equal(peek().events.length, 0);
+    assert.equal(peek().watchedDone[0].runId, id);
+    db.pushInbox(ws, { kind: 'stopper', message: 'test' });
+    assert.equal(db.pollInbox(ws).events[0].kind, 'stopper');
+    console.log('PASS inbox: peek, single ACK, watchedDone without events, stopper');
+    const sync = (target, messages) => {
+      db.queueSync(ws, target, { admin });
+      return db.synced(ws, { ...db.take(ws, admin, cfg), messages });
+    };
+    const rows = [
+      { messageId: '9', role: 'user', author: 'Gega Jojo4:10 PMprompt', content: quote },
+      { ...answer, messageId: '10', content: 'early' }, { ...answer, messageId: '80120093886970', content: 'middle' },
+      { messageId: receipt.userMessageId, role: 'user', content: job.prompt }, ...flow.confirmed.values(), answer,
+    ];
+    sync(chat, [...rows, { ...answer, content: 'ObsoleteToken' }]);
+    const repeated = sync(chat, [...rows].reverse().concat(answer));
+    assert.equal(repeated.syncedCount, 6); assert.equal(repeated.totalStored, 6);
+    assert.match(repeated.summary, /Посл. ответ: BASE-86748$/);
+    const tr = db.transcript(ws, chat);
+    assert.deepEqual(tr.messages.map(m => m.messageId), rows.map(m => m.messageId));
+    assert.equal(tr.messages[0].author, 'Gega Jojo'); assert.equal(tr.messages[0].content, quote);
+    assert.equal(tr.messages[5].author, cfg.model); assert.equal(db.search(ws, 'ObsoleteToken').total, 0);
+    assert.equal(db.transcript(ws, chat, 5, 1).messages[0].messageId, answer.messageId);
+    const wide = ['9007199254740992','9007199254740993','99999999999999999999999999999999'];
+    sync('98765', [...wide].reverse().map(messageId => ({ ...answer, messageId })));
+    assert.deepEqual(db.transcript(ws, '98765').messages.map(m => m.messageId), wide);
+    assert.throws(() => normalizeMessages([{ ...answer, messageId: Number(wide[1]) }]));
+    assert.equal(db.queueSteer(ws, chat, 'hold').mode, 'manual_next_turn');
+    db.queue(ws, [{ agent: chat, prompt: 'Another job' }], admin);
+    const next = db.take(ws, admin, cfg);
+    db.event(ws, 'arm', next); db.event(ws, 'started', { ...next, userMessageId: '80120093886991' });
+    assert.equal(db.heartbeat(ws, next).steers.length, 0);
+    assert.throws(() => db.ackSteer(ws, { ...next, steerId: steer.steerId, ok: true }));
+    db.queueSteer(ws, next.id, 'expire'); now += TTL.running + 1; db.sweep();
+    assert.equal(db.report(ws, next.id).steers[0].state, 'not_delivered');
+    console.log('PASS sync: six messages, pagination, 32-digit IDs, authors, literal UI quote, summary, FTS; run isolation and expiry');
+  } finally { db.close(); }
+  await isolatedCompletionTest(ws);
+}
+
+// Drive the actual worker, content observer and ledger with a virtual clock. The
+// page's own timers never fire, as in a throttled background tab. No live I/O.
+async function isolatedCompletionTest(ws) {
+  const assert = require('node:assert/strict'), vm = require('node:vm');
+  let now = 100000000, awake = false, beats = 0, reports = 0, listener, problem;
+  const Clock = class extends Date { static now() { return now; } };
+  const db = new Ledger(':memory:', () => now, { archiveDir: null });
+  const cfg = { model: '6.3 Astra', effort: 'Max' }, admin = '101', tab = 9, key = 'job:9';
+  const src = { id: 'test', frameId: 0, documentId: 'test-doc', tab: { id: tab } };
+  const store = {}, location = {}, event = { addListener() {} };
+  const storage = { get: async k => k ? { [k]: store[k] } : { ...store },
+    set: async v => Object.assign(store, v), remove: async k => { delete store[k]; } };
+  const chrome = { storage: { session: storage, local: { ...storage, setAccessLevel: async () => {} } },
+    runtime: { id: src.id, onMessage: event }, action: { setTitle: async () => {}, onClicked: event },
+    tabs: { get: async () => ({ url: location.href }), onRemoved: event, onUpdated: event, onReplaced: event,
+      async sendMessage(t, msg, options) {
+        if (!awake) throw Error('unresponsive tab');
+        assert.equal(t, tab); assert.equal(options.documentId, src.documentId);
+        assert.equal(msg.type, 'cua:check_run'); assert(!('lease' in msg));
+        listener(msg, { id: src.id }, () => {});
+      } } };
+  const sw = vm.createContext({ chrome, URL, Date: Clock, importScripts() {}, clearTimeout, setTimeout });
+  const script = name => fs.readFileSync(path.join(__dirname, 'extension', name), 'utf8');
+  vm.runInContext(script('worker.js'), sw);
+  sw.post = async (op, b) => {
+    if (op === 'heartbeat') { beats++; return db.heartbeat(ws, b); }
+    if (op === 'steers') return { ok: true, steers: [] };
+    const ack = db.event(ws, op, b);
+    if (op === 'done' && ++reports === 1) throw Object.assign(Error('lost receipt'), { temporary: true });
+    return ack;
+  };
+  const page = vm.createContext({ location, URL, Date: Clock, window: { addEventListener() {} },
+    setTimeout: () => 1, clearTimeout() {}, getComputedStyle: () => ({ visibility: 'visible' }),
+    chrome: { runtime: { id: src.id, onMessage: { addListener(fn) { listener = fn; } }, sendMessage: m => sw.handle(m, src) } } });
+  vm.runInContext(script('brain.js'), page);
+  function start(chat, userMessageId) {
+    const [id] = db.queue(ws, [{ name: 'Monitor ' + chat, prompt: 'Test' }], admin);
+    const job = db.take(ws, admin, cfg), receipt = { conversationId: chat, userMessageId, thread: 'r/test' };
+    assert.equal(job.id, id); db.event(ws, 'arm', job); db.event(ws, 'started', { ...job, ...receipt });
+    store[key] = { ...job, ...receipt, doc: src.documentId, tab, phase: 'running', until: now + TTL.running };
+    location.href = urlFor(ws, chat);
+    return { job, receipt };
+  }
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function tick(ms = 45000) {
+    now += ms; await sw.sweepJobs(); await settle(); db.sweep();
+    if (problem) throw problem;
+  }
+  try {
+    const lost = start('901', '90').job, expires = db.run(ws, lost.id).expires;
+    now += 1000; db.heartbeat(ws, { ...lost, generating: false });
+    assert.equal(db.run(ws, lost.id).expires, expires);
+    for (let i = 0; i < 40; i++) await tick();
+    assert.equal(beats, 0); assert.equal(db.run(ws, lost.id).state, 'check');
+    assert.equal(db.capabilities(ws).activeSlots, 0); assert(!store[key]);
+    assert.deepEqual(db.pollInbox(ws).events.map(e => e.kind), ['blocker']);
+    console.log('PASS watchdog: 30 min, URL only, zero fake renewals, one blocker and zero active slots');
+
+    const { job, receipt } = start('902', '9007199254740992');
+    const question = { id: receipt.userMessageId, thread: receipt.thread, user: true };
+    const answer = { id: '9007199254740993', thread: receipt.thread, a: {} };
+    const old = { id: '9007199254740991', thread: receipt.thread, a: {} };
+    const node = { isConnected: true, getClientRects: () => [1], closest: () => null, getAttribute: () => null,
+      querySelector: () => null, querySelectorAll: () => [], matches: () => false };
+    const button = innerText => ({ ...node, innerText });
+    let marks = [answer, question], busy = true, ready = true, content = 'intermediate', streaming = null;
+    const flag = { ...node, closest: () => ({ ...node, contains: el => el === streaming?.a }) };
+    Object.assign(page, { picker: () => button('Max 6.3 Astra'), markers: () => marks,
+      document: { querySelectorAll: sel => busy && sel === 'button,[role=button]' ? [button('Stop')]
+        : streaming && sel.includes('data-is-streaming') ? [flag] : [] },
+      readTurn: (rows, i) => ({ row: { messageId: rows[i].id, role: rows[i].user ? 'user' : 'assistant',
+        author: cfg.model, model: rows[i].unsigned ? null : rows[i].model || cfg.model, content }, identifiedUser: !!rows[i].user, box: node,
+        actions: ready ? [button('Copy'), button('Retry')] : [button('Copy')] }),
+      tryExpandReasoning: () => false, extractReasoning: () => ({}) });
+    awake = true;
+    const observing = page.watchAnswer(job, receipt, new Set()).catch(e => { problem = e; });
+    await settle();
+    assert.equal(page.nudgeCheck({ ...store[key], id: 'wrong' }), false);
+    for (let i = 0; i < 40; i++) await tick();
+    assert(beats > 0); assert.equal(db.run(ws, job.id).state, 'running'); assert.equal(reports, 0);
+    busy = false; ready = false; marks = [answer]; // question scrolled out after a verified observation
+    await tick(); await tick(); assert.equal(reports, 0);
+    ready = true; streaming = answer; await tick(); await tick(); assert.equal(reports, 0);
+    marks = [answer, old]; streaming = old; // unrelated progress still marked busy
+    await tick(); content = 'final'; await tick(); assert.equal(reports, 0);
+    await tick(); assert.equal(reports, 1); await observing;
+    assert.equal(store[key].phase, 'outbox'); await tick(5000);
+    assert.equal(reports, 2); assert(!store[key]);
+    const result = db.report(ws, job.id, true);
+    assert.equal(result.status, 'completed'); assert.equal(result.answer, 'final'); assert.equal(result.answerMessageId, answer.id);
+    assert.equal(db.capabilities(ws).activeSlots, 0); assert.deepEqual(db.pollInbox(ws).events.map(e => e.kind), ['done']);
+    streaming = null;
+    const sample = () => page.answerFor(job, receipt, new Set(), new Map());
+    assert(!sample()); // no original question and no prior binding
+    marks = [question, { ...question, id: '9007199254740994' }, { ...answer, id: '9007199254740995' }];
+    assert(!sample()); marks = [question, { ...answer, thread: 'r/other' }]; assert(!sample());
+    const tail = { ...answer, id: '9007199254740995', unsigned: true };
+    marks = [question, tail]; assert(!sample());
+    marks = [tail, question, answer, { ...tail, id: '9007199254740994' }];
+    assert.equal(sample().answerMessageId, tail.id);
+    marks = [question, { ...answer, model: 'Other' }, tail]; assert.throws(sample);
+    console.log('PASS completion: 30 min active, suspended timers, old vs live streaming, one done after lost ACK, zero active slots');
+    console.log('PASS grouped answers: signed group only, no unrelated chat, later user or conflicting model');
+  } finally { db.close(); }
+}
+
 async function selftest() {
   const assert = require('node:assert/strict'); let clock = 1000000;
   const ws = '123', admin = '101', chat = '9007199254740993123';
@@ -2118,7 +2430,7 @@ async function selftest() {
       assert.equal(stq.state, 'pending');
       const hbWithSteer = adb.heartbeat(ws, aj);
       assert.equal(hbWithSteer.steers.length, 1);
-      adb.ackSteer(ws, stq.steerId, true);
+      adb.ackSteer(ws, { ...aj, steerId: stq.steerId, ok: true });
       adb.event(ws, 'done', {
         ...aj, conversationId: '505050', userMessageId: '1001', answerMessageId: '1002',
         answer: 'Итог: 4', reasoning: 'Шаг 1: сложил 2 и 2. УникальныйМаркерРассуждений77.',
@@ -2129,6 +2441,7 @@ async function selftest() {
       const rep = adb.report(ws, arun, true);
       assert.match(rep.reasoning, /УникальныйМаркерРассуждений77/);
       assert.equal(rep.messagesAfter.length, 1);
+      assert.equal(rep.steers[0].state, 'unconfirmed', 'a click alone is not a receipt');
       assert(adb.search(ws, 'УникальныйМаркерРассуждений77').total >= 1);
       assert(fs.existsSync(path.join(tmpArch, ws, 'INDEX.md')));
       assert(fs.existsSync(path.join(rep.archivePath, 'README.md')));

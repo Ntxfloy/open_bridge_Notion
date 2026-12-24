@@ -233,25 +233,21 @@ async function sweepJobs() {
       if (!retried && j.again <= now) { await flush({ ...j, key: k }); retried = true; }
       continue;
     }
-    if (j.phase === 'running' && j.tab != null && now - (j.lastBeatAt || 0) >= 45000) {
-      const t = await chrome.tabs.get(j.tab).catch(() => null);
-      const loc = t ? locationOf(t.pendingUrl || t.url) : null;
-      if (t && matches(loc, j.workspace, j.conversationId)) {
-        try {
-          const ack = await post('heartbeat', { ...base(j), generating: true });
-          if (ack.active) {
-            await putSession(k, { ...j, until: now + 1200000, lastBeatAt: now });
-            continue;
-          }
-        } catch (e) {
-          if (e.temporary) {
-            await putSession(k, { ...j, until: now + 1200000, lastBeatAt: now });
-            continue;
-          }
-        }
-      }
+    if (j.until <= now) {
+      await fail(j, j.phase === 'running'
+        ? 'Нет подтверждения от вкладки агента. Проверьте чат. Повторной отправки не было.'
+        : 'Истекло время работы вкладки. Проверьте чат.');
+      continue;
     }
-    if (j.until <= now) await fail(j, 'Истекло время работы вкладки. Проверьте чат.');
+    // An open URL is not evidence of generation. Wake only the original document's
+    // observer, never the submit path. Do not await the tab inside serial(): its
+    // heartbeat or final receipt must be able to use this same queue.
+    if (j.phase !== 'running' || j.tab == null || !j.doc || now < (j.nextCheckAt || 0)) continue;
+    await putSession(k, { ...j, nextCheckAt: now + 15000 });
+    chrome.tabs.sendMessage(j.tab, {
+      type: 'cua:check_run', id: j.id, workspace: j.workspace,
+      conversationId: j.conversationId, userMessageId: j.userMessageId,
+    }, { documentId: j.doc }).catch(() => { /* no proof: leave the existing deadline intact */ });
   }
 }
 
@@ -464,16 +460,21 @@ async function stage(m, j) {
     if (m.type === 'cua:heartbeat') {
       if (j.phase !== 'running') return { ok: true, active: false, steers: [] };
       ensure(same(m, j), 'Другая модель или effort');
+      ensure(matches(loc, j.workspace, j.conversationId) && j.until > Date.now(), 'Запуск устарел или изменился адрес чата');
+      if (m.generating !== true) return { ok: true, active: true, steers: [] };
       try {
-        const ack = await post('heartbeat', { ...base(j), generating: !!m.generating });
-        if (ack.active === false) return { ok: true, active: false, steers: ack.steers || [] };
-        await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000, lastBeatAt: Date.now() });
+        const ack = await post('heartbeat', { ...base(j), generating: m.generating });
+        if (ack.active === false) {
+          await session.remove(jobKey(j.tab));
+          return { ok: true, active: false, steers: [] };
+        }
+        if (ack.active === true) {
+          const until = Math.min(Date.now() + 1200000, Date.parse(ack.deadline) || Infinity);
+          await putSession(jobKey(j.tab), { ...j, until });
+        }
         return { ok: true, active: true, deadline: ack.deadline, steers: ack.steers || [] };
       } catch (netErr) {
-        if (netErr.temporary) {
-          await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000, lastBeatAt: Date.now() });
-          return { ok: true, active: true, pending: true, steers: [] };
-        }
+        if (netErr.temporary) return { ok: true, active: true, pending: true, steers: [] };
         return { ok: false, active: false, error: cleanError(netErr), steers: [] };
       }
     }

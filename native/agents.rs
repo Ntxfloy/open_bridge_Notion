@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -311,6 +312,32 @@ fn ensure_bridge(script: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Best-effort bridge startup when `OpenNotionBridge-Rust.exe` starts serving.
+/// Launches `node ClickUpAgents/agent.cjs serve` in the background if port 38761 is not listening.
+pub fn ensure_bridge_on_start(cfg: &V) {
+    if std::env::var("CUA_NO_BRIDGE_AUTOSTART").as_deref() == Ok("1") {
+        return;
+    }
+    let script = match resolve_script(cfg) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    match ensure_bridge(&script) {
+        Ok(true) => eprintln!("ClickUpAgents bridge: started on 127.0.0.1:{BRIDGE_PORT}"),
+        Ok(false) => {
+            if bridge_running() {
+                eprintln!("ClickUpAgents bridge: already running on 127.0.0.1:{BRIDGE_PORT}");
+            } else {
+                eprintln!(
+                    "ClickUpAgents bridge: failed to bind 127.0.0.1:{BRIDGE_PORT} ({})",
+                    script.display()
+                );
+            }
+        }
+        Err(e) => eprintln!("ClickUpAgents bridge: autostart error: {e}"),
+    }
+}
+
 fn fetch_capabilities(script: &Path, ws: &str) -> Result<V> {
     run_agent_cli(
         script,
@@ -442,57 +469,134 @@ fn wait_for_run(
     }
 }
 
+// Keep the whole snapshot: the label only chooses the highest-priority wakeup.
+fn inbox_wake_reason(res: &V) -> Option<&'static str> {
+    let events = res["events"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if events.iter().any(|e| e["kind"] == "stopper") {
+        Some("stopper")
+    } else if res["watchedDone"].as_array().is_some_and(|v| !v.is_empty())
+        || events
+            .iter()
+            .any(|e| matches!(e["kind"].as_str(), Some("done" | "failed")))
+    {
+        Some("run_done")
+    } else if !events.is_empty() {
+        Some("ping")
+    } else {
+        None
+    }
+}
+
+struct InboxWait {
+    total: u64,
+    slice: Option<u64>,
+    spec: V,
+}
+
+impl InboxWait {
+    fn parse(args: &V) -> Result<Self> {
+        let total = num(args, "timeout_sec", 50, 600)? as u64;
+        ensure!(total > 0, "timeout_sec must be 1..600");
+        let slice = match args.get("slice_sec") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|s| (1..=50).contains(s))
+                    .context("slice_sec must be 1..50")?,
+            ),
+        };
+        let mut watch = Vec::new();
+        if let Some(items) = args.get("watch") {
+            for item in items.as_array().context("watch must be an array")? {
+                let target = item.as_str().context("invalid watch target")?.trim();
+                ensure!(!target.is_empty(), "empty watch target");
+                watch.push(target);
+            }
+        }
+        let peek = match args.get("peek") {
+            Some(v) => v.as_bool().context("peek must be a boolean")?,
+            None => false,
+        };
+        Ok(Self {
+            total,
+            slice,
+            spec: json!({ "watch": watch, "ack": !peek }),
+        })
+    }
+
+    fn interval(&self) -> u64 {
+        self.slice.unwrap_or(self.total).min(self.total)
+    }
+
+    fn finish(&self, ws: &str, mut res: V, slept: u64, reason: Option<&str>) -> V {
+        let remaining = if reason.is_none() {
+            self.total.saturating_sub(slept)
+        } else {
+            0
+        };
+        let more = remaining > 0;
+        res["woke"] = json!(reason.is_some());
+        res["woke_by"] = json!(reason.unwrap_or(if more { "slice" } else { "timeout" }));
+        res["slept_sec"] = json!(slept);
+        res["continue_wait"] = json!(more);
+        res["remaining_sec"] = json!(remaining);
+        if more {
+            // Never replay a spawn, send, sync, or a separate ack to resume a wait.
+            res["next_call"] = json!({
+                "workspace": ws, "timeout_sec": remaining, "slice_sec": self.slice,
+                "watch": self.spec["watch"], "peek": self.spec["ack"] == false,
+            });
+        }
+        res
+    }
+}
+
 fn sleep_wait_inbox(
     script: &Path,
     ws: &str,
-    timeout_sec: u64,
-    watch: Vec<String>,
-    peek: bool,
+    args: &V,
     progress_cb: Option<&ProgressCb<'_>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<V> {
-    let total = timeout_sec.clamp(1, 600);
+    let wait = InboxWait::parse(args)?;
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(total);
-    let mut last_progress = Instant::now();
-    let spec = json!({ "watch": watch, "ack": !peek });
+    let deadline = started + Duration::from_secs(wait.interval());
+    let mut last_progress = started;
+    let cmd = [ws.to_owned(), "inbox".to_owned(), "-".to_owned()];
     loop {
-        let mut res = run_agent_cli(
-            script,
-            &[ws.to_owned(), "inbox".to_owned(), "-".to_owned()],
-            Some(&spec),
-            DEFAULT_CLI_TIMEOUT,
-            true,
-        )?;
-        let woke = res.get("woke").and_then(V::as_bool).unwrap_or(false);
-        if woke {
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("woke_by".into(), json!("ping"));
-                obj.insert("slept_sec".into(), json!(started.elapsed().as_secs()));
-            }
-            return Ok(res);
-        }
-        if Instant::now() >= deadline {
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("woke_by".into(), json!("timeout"));
-                obj.insert("slept_sec".into(), json!(started.elapsed().as_secs()));
-            }
-            return Ok(res);
+        ensure!(
+            !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            "sleep_wait stream closed"
+        );
+        // Leave room for SQLite's busy timeout, not a fresh 20s past a short slice.
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let cli_timeout = if wait.slice.is_some() {
+            DEFAULT_CLI_TIMEOUT.min(budget + Duration::from_secs(6))
+        } else {
+            DEFAULT_CLI_TIMEOUT
+        };
+        let res = run_agent_cli(script, &cmd, Some(&wait.spec), cli_timeout, true)?;
+        ensure!(res.is_object(), "invalid inbox response");
+        let reason = inbox_wake_reason(&res);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if reason.is_some() || left.is_zero() {
+            return Ok(wait.finish(ws, res, started.elapsed().as_secs(), reason));
         }
         if let Some(cb) = progress_cb
             && last_progress.elapsed() >= Duration::from_secs(10)
         {
             last_progress = Instant::now();
-            let active_n = res
-                .get("activeRuns")
-                .and_then(V::as_array)
-                .map_or(0, Vec::len);
+            let active_n = res["activeRuns"].as_array().map_or(0, Vec::len);
             cb(
                 started.elapsed().as_secs(),
-                total,
+                wait.total,
                 &format!("sleeping for subagent pings ({active_n} active)"),
             );
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(left.min(Duration::from_millis(500)));
     }
 }
 
@@ -549,26 +653,21 @@ pub fn handle_with_cfg(
     a: &V,
     progress_cb: Option<&ProgressCb<'_>>,
 ) -> Result<V> {
+    handle_with_cancel(cfg, name, a, progress_cb, None)
+}
+
+pub fn handle_with_cancel(
+    cfg: &V,
+    name: &str,
+    a: &V,
+    progress_cb: Option<&ProgressCb<'_>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<V> {
     let script = resolve_script(cfg)?;
     let ws = resolve_workspace(cfg, a, &script)?;
     match name {
         "clickup_agent_capabilities" => fetch_capabilities(&script, &ws),
-        "clickup_sleep_wait" => {
-            let timeout_sec = num(a, "timeout_sec", 50, 600)?.max(1) as u64;
-            let peek = a.get("peek").and_then(V::as_bool).unwrap_or(false);
-            let watch: Vec<String> = a
-                .get("watch")
-                .and_then(V::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(V::as_str)
-                        .map(|x| x.trim().to_owned())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            sleep_wait_inbox(&script, &ws, timeout_sec, watch, peek, progress_cb)
-        }
+        "clickup_sleep_wait" => sleep_wait_inbox(&script, &ws, a, progress_cb, cancel),
         "clickup_notify_parent" => {
             let message = req(a, "message")?;
             let mut spec = Map::new();
@@ -1095,5 +1194,78 @@ pub fn handle_with_cfg(
             }
         }
         _ => bail!("unknown clickup agent tool: {name}"),
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    #[test]
+    fn wake_priority_keeps_every_event_and_watch() -> Result<()> {
+        let wait = InboxWait::parse(&json!({"timeout_sec":105,"slice_sec":45}))?;
+        let mut res = json!({"woke":true,"events":[],"watchedDone":[{"status":"failed"}]});
+        assert_eq!(inbox_wake_reason(&res), Some("run_done"));
+        res["events"] = json!([{"kind":"question"}]);
+        assert_eq!(inbox_wake_reason(&res), Some("run_done"));
+        res["events"] = json!([{"kind":"ping"},{"kind":"stopper"}]);
+        let reason = inbox_wake_reason(&res);
+        let out = wait.finish("1500560000010452", res.clone(), 45, reason);
+        assert_eq!(out["woke_by"], "stopper");
+        assert_eq!(out["events"], res["events"]);
+        assert_eq!(out["watchedDone"], res["watchedDone"]);
+        assert_eq!(out["continue_wait"], false);
+        assert!(out.get("next_call").is_none());
+        for (kind, label) in [
+            ("stopper", "stopper"),
+            ("done", "run_done"),
+            ("failed", "run_done"),
+            ("question", "ping"),
+            ("ping", "ping"),
+        ] {
+            let event = json!({"events":[{"kind":kind}],"watchedDone":[]});
+            assert_eq!(inbox_wake_reason(&event), Some(label));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slices_preserve_watch_and_ack_without_shortening_long_calls() -> Result<()> {
+        let ws = "1500560000010452";
+        let empty = json!({"events":[],"watchedDone":[],"activeRuns":[]});
+        assert_eq!(inbox_wake_reason(&empty), None);
+        for total in [50_u64, 65, 105, 600] {
+            let full = InboxWait::parse(&json!({"timeout_sec":total}))?;
+            assert_eq!(full.interval(), total);
+            for peek in [false, true] {
+                let mut args =
+                    json!({"timeout_sec":total,"slice_sec":45,"watch":["r_test"],"peek":peek});
+                let mut elapsed = 0_u64;
+                loop {
+                    let wait = InboxWait::parse(&args)?;
+                    assert_eq!(wait.spec, json!({"ack":!peek,"watch":["r_test"]}));
+                    assert_eq!(wait.interval(), (total - elapsed).min(45));
+                    elapsed += wait.interval();
+                    let out = wait.finish(ws, empty.clone(), wait.interval(), None);
+                    assert_eq!(out["remaining_sec"], total - elapsed);
+                    assert_eq!(out["continue_wait"], elapsed < total);
+                    if elapsed == total {
+                        assert_eq!(out["woke_by"], "timeout");
+                        assert!(out.get("next_call").is_none());
+                        break;
+                    }
+                    assert_eq!(out["woke_by"], "slice");
+                    args = out["next_call"].clone();
+                    assert_eq!(args["workspace"], ws);
+                }
+            }
+        }
+        for bad in [0, 51] {
+            assert!(InboxWait::parse(&json!({"slice_sec":bad})).is_err());
+        }
+        let closed = AtomicBool::new(true);
+        let err = sleep_wait_inbox(Path::new(""), ws, &json!({}), None, Some(&closed)).unwrap_err();
+        assert!(err.to_string().contains("stream closed"));
+        Ok(())
     }
 }
