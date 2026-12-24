@@ -6,7 +6,7 @@ importScripts('pair.js');
 const session = chrome.storage.session;
 const trusted = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(() => chrome.storage.local, () => session);
 const PROTO = 3;
-const EXT_VER = '0.5.0';
+const EXT_VER = '0.5.1';
 const ALARM_NAME = 'cua:sw_poll';
 const defaultTitle = 'ClickUp Agents · включить/отключить фоновый приём';
 chrome.action.setTitle({ title: defaultTitle }).catch(() => { });
@@ -187,19 +187,27 @@ const cleanError = e => String(e?.message || e || 'Нет подтвержден
 // Persist a final acknowledgement before network I/O. Retry only the report, never the click.
 async function flush(j) {
   const key = j.key || jobKey(j.tab);
-  if (Date.now() > j.discardAt) { await session.remove(key); return { ok: false, error: 'Проверьте статус запуска в реестре' }; }
+  if (Date.now() > j.discardAt) {
+    await session.remove(key);
+    if (j.cleanupBlankTab && j.tab != null) chrome.tabs.remove(j.tab).catch(() => { });
+    return { ok: false, error: 'Проверьте статус запуска в реестре' };
+  }
   try {
     const r = await post(j.op, { ...base(j), ...j.payload });
     await cache(j.workspace, r.roster);
     await session.remove(key);
-    if (j.createdForSync && j.tab != null) { chrome.tabs.remove(j.tab).catch(() => { }); }
+    if ((j.createdForSync || j.cleanupBlankTab) && j.tab != null) { chrome.tabs.remove(j.tab).catch(() => { }); }
     return { ok: true, state: r.state };
   } catch (e) {
     if (!e.temporary && (j.op === 'done' || j.op === 'synced')) {
       const failure = { ...j, key, op: 'fail', payload: { error: cleanError(e) } };
       await putSession(key, failure); return flush(failure);
     }
-    if (!e.temporary) { await session.remove(key); return { ok: false, error: cleanError(e) }; }
+    if (!e.temporary) {
+      await session.remove(key);
+      if (j.cleanupBlankTab && j.tab != null) chrome.tabs.remove(j.tab).catch(() => { });
+      return { ok: false, error: cleanError(e) };
+    }
     await putSession(key, { ...j, key, again: Date.now() + 3500 });
     return { ok: true, pending: true };
   }
@@ -207,7 +215,10 @@ async function flush(j) {
 
 async function finish(j, op, payload) {
   const key = j.key || jobKey(j.tab);
-  const item = { ...base(j), key, tab: j.tab, createdForSync: !!j.createdForSync, phase: 'outbox', op, payload, again: 0, discardAt: Date.now() + 1200000 };
+  const cleanupBlankTab = op === 'fail'
+    && !!(j.createdByExt && !j.conversationId && (j.phase === 'opening' || j.phase === 'preparing'))
+    && !/черновик/i.test(String(payload?.error || ''));
+  const item = { ...base(j), key, tab: j.tab, createdForSync: !!j.createdForSync, cleanupBlankTab, phase: 'outbox', op, payload, again: 0, discardAt: Date.now() + 1200000 };
   await putSession(key, item);
   return flush(item);
 }
@@ -310,9 +321,9 @@ async function dispatch(ctrl, job) {
     if (isSync) ensure(valid(job.conversationId), 'Для чтения чата нужен conversationId');
 
     const peers = await related(job.workspace, job.conversationId);
-    let child, createdForSync = false;
+    let child, createdForSync = false, createdByExt = false;
     if (isSync) {
-      const reusable = peers.find(t => !t.active && !t.pinned && !t.discarded && !t.pendingUrl);
+      const reusable = peers.find(t => !t.pinned && !t.discarded && !t.pendingUrl);
       if (reusable && !(await getSession(jobKey(reusable.id)))) {
         child = reusable;
       }
@@ -320,23 +331,43 @@ async function dispatch(ctrl, job) {
         const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
         child = await createChildTab(ctrl, url);
         createdForSync = true;
+        createdByExt = true;
       }
     } else if (peers.length) {
-      ensure(job.conversationId, 'Открыт другой новый чат с общим черновиком. Сохраните его и закройте вкладку.');
-      ensure(peers.length === 1, 'Закройте дублирующиеся вкладки этого агента');
-      child = peers[0];
-      const own = await getSession(ownKey(child.id));
-      ensure(own?.agent === job.agentId && own.chat === job.conversationId && !child.active && !child.pinned && !child.discarded && !child.pendingUrl && !(await getSession(jobKey(child.id))),
-        'Чат уже открыт вручную или активен. Сохраните черновик и закройте вкладку перед продолжением.');
-      const p = await probe(child.id);
-      ensure(matches(p, job.workspace, job.conversationId) && p.empty && !p.busy, 'У агента есть черновик или незавершённый ответ');
+      if (!job.conversationId) {
+        // New agent spawn: allow reusing an idle empty /ai/brain tab; only block if another blank tab has a draft or active job.
+        for (const t of peers) {
+          if (await getSession(jobKey(t.id))) {
+            throw new Error('Другой новый чат ещё запускается. Подождите пару секунд.');
+          }
+          const p = await probe(t.id).catch(() => null);
+          if (p && (!p.empty || p.busy)) {
+            throw new Error('Открыт другой новый чат с общим черновиком. Сохраните его и закройте вкладку.');
+          }
+          if (!child && !t.pinned && !t.discarded && !t.pendingUrl) {
+            child = t;
+          }
+        }
+        if (!child) {
+          child = await createChildTab(ctrl, `https://app.clickup.com/${job.workspace}/ai/brain`);
+          createdByExt = true;
+        }
+      } else {
+        ensure(peers.length === 1, 'Закройте дублирующиеся вкладки этого агента');
+        child = peers[0];
+        ensure(!child.pinned && !child.discarded && !child.pendingUrl && !(await getSession(jobKey(child.id))),
+          'Вкладка агента закреплена, выгружена или уже занята другим запуском.');
+        const p = await probe(child.id);
+        ensure(matches(p, job.workspace, job.conversationId) && p.empty && !p.busy, 'У агента есть черновик или незавершённый ответ');
+      }
     } else {
       // Closed agent chat (or fresh new agent): open reliably by saved conversationId regardless of main tab state.
       const url = `https://app.clickup.com/${job.workspace}/ai/brain` + (job.conversationId ? '?conversationId=' + job.conversationId : '');
       child = await createChildTab(ctrl, url);
+      createdByExt = true;
     }
 
-    const j = { ...job, kind: isSync ? 'sync' : 'send', createdForSync, tab: child.id, session: ctrl.session, phase: 'opening', until: Date.now() + (isSync ? 90000 : 75000) };
+    const j = { ...job, kind: isSync ? 'sync' : 'send', createdForSync, createdByExt, tab: child.id, session: ctrl.session, phase: 'opening', until: Date.now() + (isSync ? 90000 : 75000) };
     await putSession(jobKey(child.id), j);
     wake(child.id);
   } catch (e) {
@@ -463,11 +494,17 @@ async function stage(m, j) {
     }
     ensure(same(m, j), 'Другая модель или effort');
     if (m.type === 'cua:arm') {
-      ensure(j.kind !== 'sync' && j.phase === 'preparing' && matches(loc, j.workspace, j.conversationId) && !tab.active && !tab.pinned, 'Изменилась вкладка агента');
+      ensure(j.kind !== 'sync' && j.phase === 'preparing', 'Неверная фаза запуска');
+      ensure(matches(loc, j.workspace, j.conversationId), 'Изменился адрес вкладки агента');
+      ensure(!tab.pinned, 'Вкладка агента закреплена');
       const ctrl = await getController();
       ensure(ctrl?.enabled && ctrl.ws === j.workspace, 'Фоновый приём отключён');
       ensure(!ctrl.adminChat || j.conversationId !== ctrl.adminChat, 'Цель совпала с главным чатом');
-      ensure(!(await related(j.workspace, j.conversationId, j.tab)).length, 'Есть другая вкладка с тем же черновиком');
+      for (const peer of await related(j.workspace, j.conversationId, j.tab)) {
+        ensure(!(await getSession(jobKey(peer.id))), 'Другая вкладка с тем же адресом уже занята');
+        const pp = await probe(peer.id).catch(() => null);
+        ensure(!pp || (pp.empty && !pp.busy), 'Есть другая вкладка с тем же черновиком');
+      }
       await post('arm', { ...base(j), conversationId: j.conversationId });
       await putSession(jobKey(j.tab), { ...j, phase: 'armed', until: Date.now() + 85000 });
       return { ok: true };
