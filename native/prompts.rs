@@ -220,8 +220,8 @@ const PROMPTS: &[Prompt] = &[
                     "clickup_list_agents": args,
                     "clickup_list_agent_roles": args
                 }),
-                "Эти инструменты (clickup_*) предназначены ТОЛЬКО для ClickUp AI Brain с активным расширением ClickUpAgents; не используй их с других платформ. Начни с проверки capabilities (platform=clickup, extensionConnected, config, activeSlots/maxSlots/freeSlots), затем просмотри существующих агентов и роли.\n\
-                 Переиспользуй подходящего специалиста через clickup_send_agent вместо создания дубликатов. Если нужный агент занят — клонируй его через clickup_clone_agent. Не повторяй отправку после таймаута или статуса check без проверки исходного чата. Для долгих задач (>3 мин) вызывай clickup_wait_agent повторно до done=true.",
+                "Эти инструменты (clickup_*) предназначены ТОЛЬКО для ClickUp AI Brain с активным расширением ClickUpAgents; не используй их с других платформ. Начни с проверки capabilities (platform=clickup, extensionConnected, config, activeSlots, maxSlots=0 означает безлимит, activeMission, archiveDir), затем просмотри существующих агентов и роли.\n\
+                 Переиспользуй подходящего специалиста через clickup_send_agent, клонируй занятого через clickup_clone_agent, а для живых уточнений думающему агенту без нажатия Stop используй clickup_steer_agent. Во время работы субагентов засыпай через clickup_sleep_wait (рекомендуется timeout_sec=50); субагенты могут тегать тебя через clickup_notify_parent. Для ночной работы запускай clickup_mission с жёсткими стопперами (max_hours, max_turns) и завершай через action=complete.",
             ))
         },
     },

@@ -141,31 +141,108 @@ function newUser(job,before){
   return {conversationId:loc.chat,userMessageId:fresh[0].id,thread:fresh[0].thread};
 }
 const after=(a,b)=>!!(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+function extractReasoning(box){
+  if(!box)return {stepsSummary:null,reasoning:''};
+  let stepsSummary=null;
+  const parts=[];
+  const seen=new Set();
+  const push=s=>{const t=String(s||'').replace(/\r\n?/g,'\n').trim();if(t && !seen.has(t)){seen.add(t);parts.push(t);}};
+  for(const el of box.querySelectorAll('details,[data-testid*="think" i],[data-testid*="reason" i],[data-testid*="step" i],[class*="think" i],[class*="reason" i],[class*="thought" i]')){
+    if(el.closest('pre,code,[contenteditable=true]'))continue;
+    const sum=el.tagName==='DETAILS'?clean(el.querySelector('summary')?.textContent||''):'';
+    if(sum && !stepsSummary)stepsSummary=sum.slice(0,160);
+    // Read textContent so even collapsed <details> content is harvested safely without layout jank.
+    const txt=el.tagName==='DETAILS'
+      ? [...el.childNodes].filter(n=>n.nodeName!=='SUMMARY').map(n=>n.textContent||'').join('\n').trim()
+      : (el.textContent||'').trim();
+    if(txt && txt!==sum)push(txt);
+  }
+  if(!stepsSummary){
+    const m=(box.textContent||'').match(/\b(?:Finished in \d+ steps?|Thought for [^\n]{1,32}|Рассужден[а-я]+[^\n]{0,32})/i);
+    if(m)stepsSummary=clean(m[0]).slice(0,160);
+  }
+  return {stepsSummary,reasoning:parts.join('\n\n').slice(0,200000)};
+}
+function tryExpandReasoning(box){
+  let clicked=false;
+  for(const b of all('button,[role=button]',box)){
+    if(b.getAttribute('aria-expanded')==='false' && matchesLabel(b,/(?:Finished in \d+ step|Show thinking|Thought for|Рассужден|Шаги)/i)){
+      try{b.click();clicked=true;}catch{}
+    }
+  }
+  return clicked;
+}
 function answerFor(job,receipt,before){
   const loc=route();assert(loc?.ws===job.workspace && loc.chat===receipt.conversationId,'Адрес ответа изменился. Проверьте вкладку.');
   if(generating())return;
   const marks=markers(job.workspace), i=marks.findIndex(x=>x.id===receipt.userMessageId);
   if(i<0)return;
-  const user=marks[i], reply=marks[i+1];
-  if(!reply || reply.thread!==receipt.thread || before.has(reply.id) || !userText(user,reply,job.prompt))return;
-  let box=reply.a.parentElement;
-  while(box && box!==document.body && !box.contains(user.a)){
-    const actions=all('button,[role=button]',box).filter(x=>after(reply.a,x));
+  const user=marks[i];
+  const replies=marks.slice(i+1).filter(m=>m.thread===receipt.thread && !before.has(m.id));
+  if(!replies.length || !userText(user,replies[0],job.prompt))return;
+  const lastReply=replies[replies.length-1];
+  let lastBox=lastReply.a.parentElement, ready=false;
+  while(lastBox && lastBox!==document.body && !lastBox.contains(user.a)){
+    const actions=all('button,[role=button]',lastBox).filter(x=>after(lastReply.a,x));
     const retry=single(actions.filter(e=>matchesLabel(e,/^(?:Retry|Retry response|Повторить|Повторить ответ)$/i)));
-    const copyBefore=retry && actions.filter(e=>after(reply.a,e)&&after(e,retry)&&matchesLabel(e,/^(?:Copy|Copy message|Copy response|Копировать|Скопировать|Копировать ответ)$/i)).at(-1);
+    const copyBefore=retry && actions.filter(e=>after(lastReply.a,e)&&after(e,retry)&&matchesLabel(e,/^(?:Copy|Copy message|Copy response|Копировать|Скопировать|Копировать ответ)$/i)).at(-1);
     const copyAfter=retry && !copyBefore ? actions.filter(e=>after(retry,e)&&matchesLabel(e,/^(?:Copy|Copy message|Copy response|Копировать|Скопировать|Копировать ответ)$/i)).at(-1) : null;
     const copyBtn=copyBefore||copyAfter;
-    if(copyBtn && enabled(retry) && enabled(copyBtn) && !box.querySelector('[aria-busy=true]')){
-      const header=document.createRange();header.setStart(box,0);header.setEndBefore(reply.a);
+    if(copyBtn && enabled(retry) && enabled(copyBtn) && !lastBox.querySelector('[aria-busy=true]')){
+      const header=document.createRange();header.setStart(lastBox,0);header.setEndBefore(lastReply.a);
       const shown=single(models(header.toString()));
-      if(!shown){box=box.parentElement;continue;}
+      if(!shown){lastBox=lastBox.parentElement;continue;}
       assert(shown.toLowerCase()===job.model.toLowerCase(),'Ответ подписан другой моделью. Проверьте вкладку.');
-      const range=document.createRange();range.setStartAfter(reply.a);range.setEndBefore(copyBtn);
-      const answer=plain(range.cloneContents(),true);
-      if(answer)return {answer,answerMessageId:reply.id};
+      ready=true;
+      break;
     }
-    box=box.parentElement;
+    lastBox=lastBox.parentElement;
   }
+  if(!ready)return;
+  // Harvest ALL messages after the user's task (multi-message responses + reasoning traces).
+  const messagesAfter=[];
+  const answerParts=[];
+  const reasoningParts=[];
+  for(let k=0;k<replies.length;k++){
+    const m=replies[k], next=replies[k+1]||null;
+    const box=findMessageContainer(m.a,next?.a||null);
+    let headerText='', content='', isAssistant=true, modelName=null, author='';
+    if(box){
+      try{const hr=document.createRange();hr.setStart(box,0);hr.setEndBefore(m.a);headerText=clean(hr.toString());}catch{}
+      const ms=models(headerText);
+      const hasReplyBtns=all('button,[role=button]',box).some(b=>after(m.a,b)&&matchesLabel(b,/^(?:Retry|Retry response|Copy|Copy response|Повторить|Копировать)$/i));
+      modelName=ms[0]||null;
+      isAssistant=ms.length===1 || hasReplyBtns || k===replies.length-1;
+      author=headerText.replace(/\b\d{1,2}:\d{2}(?:\s*[AP]M)?\b/gi,'').replace(/\bJust now\b|\b\d+\s*(?:min|mins|hr|hrs|sec|secs)\s*ago\b/gi,'').trim().slice(0,80);
+      const rInfo=extractReasoning(box);
+      // Extract clean content skipping <details> reasoning containers
+      try{
+        const br=document.createRange();br.setStartAfter(m.a);
+        const actions=all('button,[role=button]',box).filter(x=>after(m.a,x));
+        const copyCut=actions.find(e=>matchesLabel(e,/^(?:Copy|Copy message|Copy response|Копировать|Скопировать|Копировать ответ)$/i));
+        if(copyCut)br.setEndBefore(copyCut);
+        else if(next && box.contains(next.a))br.setEndBefore(next.a);
+        else br.setEnd(box,box.childNodes.length);
+        const clone=br.cloneContents();
+        clone.querySelectorAll('details,[data-testid*="think" i],[data-testid*="reason" i]').forEach(n=>n.remove());
+        content=plain(clone,true);
+      }catch{}
+      if(content || rInfo.reasoning){
+        messagesAfter.push({
+          messageId:m.id, role:isAssistant?'assistant':'user',
+          author:author||(isAssistant?(modelName||'Assistant'):'User'),
+          model:modelName, stepsSummary:rInfo.stepsSummary,
+          reasoning:rInfo.reasoning||null, content, tsText:clean(m.a.textContent),
+        });
+        if(isAssistant && content)answerParts.push(content);
+        if(rInfo.reasoning)reasoningParts.push(rInfo.stepsSummary?`[${rInfo.stepsSummary}]\n${rInfo.reasoning}`:rInfo.reasoning);
+        else if(rInfo.stepsSummary)reasoningParts.push(`[${rInfo.stepsSummary}]`);
+      }
+    }
+  }
+  const answer=answerParts.join('\n\n---\n\n').trim();
+  if(!answer)return;
+  return {answer, answerMessageId:lastReply.id, reasoning:reasoningParts.join('\n\n').slice(0,500000), messagesAfter, lastBox};
 }
 
 // --- Read-only old chat scraper (supports virtualized scroll containers) ---
@@ -326,13 +403,32 @@ async function execute(job){
   }finally {for(const e of events)window.removeEventListener(e,intervene,true);}
   const receipt=await wait(()=>newUser(job,before),'Не обнаружено новое сообщение с этим заданием. Проверьте вкладку, не повторяйте запуск.',50000);
   await step(job,'started',receipt);
-  let last=null,since=0,lastBeat=Date.now(),idleSince=0;
-  const maxWaitEnd=Date.now()+86400000;
+  let last=null,since=0,lastBeat=Date.now(),lastSteerCheck=0,idleSince=0,expandedOnce=false;
+  const maxWaitEnd=Date.now()+7*24*60*60*1000;
   let data=null;
+  async function applySteers(steers){
+    if(!Array.isArray(steers) || !steers.length)return;
+    const inp=editor();
+    const sendBtn=button(/^(?:Send|Send message|Queue|Отправить|Отправить сообщение)$/i);
+    if(!inp || !empty(inp) || !enabled(sendBtn))return;
+    const st=steers[0];
+    if(!insertPrompt(inp,st.message))return;
+    await pause(280);
+    const sendBtn2=button(/^(?:Send|Send message|Queue|Отправить|Отправить сообщение)$/i);
+    if(enabled(sendBtn2) && samePrompt(raw(inp),st.message)){
+      sendBtn2.click();
+      await rpc({type:'cua:steer_ack',id:job.id,model:job.model,effort:job.effort,steerId:st.id,ok:true}).catch(()=>null);
+      last=null;since=Date.now();idleSince=0;
+    }
+  }
   while(Date.now()<maxWaitEnd){
     const gen=generating();
     const cur=answerFor(job,receipt,before);
-    if(cur && cur.answer===last?.answer && cur.answerMessageId===last?.answerMessageId){
+    if(cur && !expandedOnce && cur.lastBox){
+      expandedOnce=true;
+      if(tryExpandReasoning(cur.lastBox)){await pause(260);last=null;continue;}
+    }
+    if(cur && cur.answer===last?.answer && cur.answerMessageId===last?.answerMessageId && (cur.messagesAfter?.length||0)===(last?.messagesAfter?.length||0)){
       if(Date.now()-since>=1500){data=cur;break;}
     }else{
       last=cur;since=Date.now();
@@ -340,18 +436,24 @@ async function execute(job){
     if(gen){idleSince=0;}
     else if(!cur){
       if(!idleSince)idleSince=Date.now();
-      else if(Date.now()-idleSince>240000)throw Error('Генерация остановилась без подтверждённого ответа. Проверьте чат.');
+      else if(Date.now()-idleSince>600000)throw Error('Генерация остановилась без подтверждённого ответа за 10 минут. Проверьте чат.');
     }
-    if(Date.now()-lastBeat>=60000){
+    if(Date.now()-lastSteerCheck>=4000){
+      lastSteerCheck=Date.now();
+      const sr=await rpc({type:'cua:poll_steer',id:job.id,model:job.model,effort:job.effort}).catch(()=>null);
+      if(sr?.steers?.length)await applySteers(sr.steers);
+    }
+    if(Date.now()-lastBeat>=45000){
       lastBeat=Date.now();
       const hb=await rpc({type:'cua:heartbeat',id:job.id,model:job.model,effort:job.effort,generating:gen}).catch(()=>null);
+      if(hb?.steers?.length)await applySteers(hb.steers);
       if(hb && hb.ok===false && hb.active===false)throw Error(hb.error||'Запуск больше не активен в мосте');
     }
     await pause(550);
   }
-  assert(data,'Нет подтверждённого конца нового ответа за 24 часа. Проверьте чат перед повтором.');
+  assert(data,'Нет подтверждённого конца нового ответа за 7 дней. Проверьте чат перед повтором.');
   assert(same(config(),job),'Модель или effort изменились до конца ответа');
-  return step(job,'done',{...receipt,...data});
+  return step(job,'done',{...receipt,answer:data.answer,answerMessageId:data.answerMessageId,reasoning:data.reasoning,messagesAfter:data.messagesAfter});
 }
 
 // Local admin panel (open Shadow DOM for accessibility). All answer content is plain text.
@@ -538,13 +640,19 @@ ${JSON.stringify({platform:'clickup',workspace:ws,agents,roles,pinnedMemories:me
     const q=clean(search.value).toLowerCase();
     const key=[roster?.rev,info.connection,tab,selected,detailMode,page,filter,q].join('|');if(!force && key===lastKey)return;lastKey=key;
     const total=roster?.total??0;heading.textContent=roster?'Агенты · '+total:'Агенты';
-    launcher.replaceChildren(el('span','dot '+(problems?'warn':working?'live':'good')),`Агенты ${total}`+(working?' · '+working+' в работе':''));
+    const mis=roster?.activeMission||null;
+    launcher.replaceChildren(el('span','dot '+(problems?'warn':(working||mis)?'live':'good')),`Агенты ${total}`+(working?' · '+working+' в работе':'')+(mis?' · миссия':''));
     footer.replaceChildren(btn('Для главного',()=>copy(brief()),'copy','main'),btn('Запуск моста',()=>copy('node agent.cjs serve'),'copy','textbtn'));
     tabs.replaceChildren(
       btn('Агенты',()=>{tab='agents';selected=null;draw(true);},'',tab==='agents'?'selected':''),
       btn('Роли',()=>{tab='roles';selected=null;draw(true);},'',tab==='roles'?'selected':''),
       btn('Память',()=>{tab='memory';selected=null;draw(true);},'',tab==='memory'?'selected':'')
     );
+    if(mis && !selected){
+      const stopBtn=btn('Стоп миссии',async()=>{try{await rpc({type:'cua:mission_stop',reason:'Остановлено кнопкой в панели'});toast('Миссия остановлена');}catch(e){toast(String(e?.message||e));}},'power','textbtn');
+      stopBtn.style.color='var(--bad)';
+      meta.append(group('note row',el('span','small grow',`Миссия ${mis.state}: цикл ${mis.turnsUsed}/${mis.maxTurns}`),stopBtn));
+    }
     if(tab==='roles'){find.hidden=false;filters.hidden=true;drawRoles(q);return;}
     if(tab==='memory'){find.hidden=false;filters.hidden=true;drawMemories(q);return;}
     filters.hidden=false;
@@ -606,6 +714,22 @@ if(typeof window!=='undefined'){
     if(s.id!==chrome.runtime.id)return;
     if(m?.type==='cua:probe'){try{reply(inspect());}catch{reply(null);}}
     if(m?.type==='cua:wake'){reply(true);schedule();}
+    if(m?.type==='cua:wake_send'){
+      try{
+        const loc=route();
+        if(!loc || loc.ws!==m.workspace || loc.chat!==m.conversationId || generating()){reply({sent:false});return;}
+        const inp=editor();
+        const sendBtn=button(/^(?:Send|Send message|Отправить|Отправить сообщение)$/i);
+        if(!inp || !empty(inp) || !enabled(sendBtn)){reply({sent:false});return;}
+        if(!insertPrompt(inp,m.prompt)){reply({sent:false});return;}
+        setTimeout(()=>{
+          const b2=button(/^(?:Send|Send message|Отправить|Отправить сообщение)$/i);
+          if(!generating() && enabled(b2) && samePrompt(raw(inp),m.prompt)){b2.click();reply({sent:true});}
+          else reply({sent:false});
+        },260);
+        return true;
+      }catch{reply({sent:false});}
+    }
   });
   window.addEventListener('pageshow',e=>{if(e.persisted)schedule();});
   schedule();

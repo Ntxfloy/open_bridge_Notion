@@ -1,18 +1,28 @@
 'use strict';
-// ClickUpAgents v3. Node >= 24. No npm dependencies. `node agent.cjs help` is the current manual.
+// ClickUpAgents v3/0.5 (schema v4). Node >= 24. No npm dependencies. `node agent.cjs help` is the current manual.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { randomUUID, createHash, timingSafeEqual } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
-const HOST = '127.0.0.1', PORT = 38761, V = 3, SCHEMA_V = 3;
+const HOST = '127.0.0.1', PORT = 38761, V = 3, SCHEMA_V = 4;
 const PLATFORM = 'clickup';
 const ACTIVE = ['queued', 'claimed', 'armed', 'running'];
-const TTL = { queued: 180000, claimed: 75000, armed: 90000, running: 1200000 };
-const MAX_RUN_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_CAP = 3;
-const MAX_CAP = 8;
+const TTL = { queued: 1800000, claimed: 90000, armed: 90000, running: 1200000 };
+const MAX_RUN_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_CAP = 0; // 0 = unlimited parallel subagents
+const MAX_CAP = 1000;
+const INBOX_KINDS = ['ping', 'question', 'blocker', 'milestone', 'done', 'failed', 'stopper'];
+const INBOX_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+const DEFAULT_ARCHIVE_DIR = () => process.env.CUA_ARCHIVE_DIR || path.join(os.homedir(), 'Documents', 'ClickUpAgents_Archive');
+const safeSlug = (s, n = 40) => slugify(s).slice(0, n) || 'agent';
+function writeFileAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
 const MEMORY_SCOPES = ['workspace', 'role', 'agent'];
 const MEMORY_KINDS = ['fact', 'decision', 'preference', 'artifact', 'summary'];
 const iso = ms => ms == null ? null : new Date(ms).toISOString();
@@ -120,8 +130,12 @@ const STARTER_ROLES = [
 // The database is private to this OS account, outside the directory Chrome loads.
 // All workspace, conversation and message IDs are TEXT, including imported IDs.
 class Ledger {
-  constructor(filename = ':memory:', clock = Date.now) {
+  constructor(filename = ':memory:', clock = Date.now, options = {}) {
     this.now = clock;
+    this.archiveDir = options.archiveDir !== undefined
+      ? options.archiveDir
+      : (filename === ':memory:' ? null : DEFAULT_ARCHIVE_DIR());
+    this.lastWakeDispatch = new Map();
     const { DatabaseSync } = require('node:sqlite');
     this.db = new DatabaseSync(filename);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
@@ -158,6 +172,8 @@ class Ledger {
       this.ensureColumn('runs', 'kind', "TEXT NOT NULL DEFAULT 'send'");
       this.ensureColumn('runs', 'wire_prompt', 'TEXT');
       this.ensureColumn('runs', 'platform', `TEXT NOT NULL DEFAULT '${PLATFORM}'`);
+      this.ensureColumn('runs', 'reasoning', 'TEXT');
+      this.ensureColumn('runs', 'messages_after', 'TEXT');
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS roles(
           id TEXT PRIMARY KEY, ws TEXT NOT NULL, slug TEXT NOT NULL, name TEXT NOT NULL,
@@ -192,13 +208,69 @@ class Ledger {
           last_poll_at INTEGER,
           ext_version TEXT,
           max_slots INTEGER NOT NULL DEFAULT ${DEFAULT_CAP},
+          archive_dir TEXT,
           updated INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS inbox_events(
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          ws TEXT NOT NULL,
+          platform TEXT NOT NULL DEFAULT '${PLATFORM}',
+          from_agent TEXT,
+          from_name TEXT,
+          run_id TEXT,
+          kind TEXT NOT NULL,
+          priority TEXT NOT NULL DEFAULT 'normal',
+          message TEXT NOT NULL,
+          payload TEXT,
+          created INTEGER NOT NULL,
+          acked_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS inbox_unacked ON inbox_events(ws, acked_at, seq);
+        CREATE TABLE IF NOT EXISTS steer_queue(
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          ws TEXT NOT NULL,
+          agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+          run_id TEXT,
+          message TEXT NOT NULL,
+          state TEXT NOT NULL,
+          error TEXT,
+          created INTEGER NOT NULL,
+          sent_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS steer_pending ON steer_queue(ws, agent, state, seq);
+        CREATE TABLE IF NOT EXISTS missions(
+          id TEXT PRIMARY KEY,
+          ws TEXT NOT NULL,
+          platform TEXT NOT NULL DEFAULT '${PLATFORM}',
+          admin_chat TEXT,
+          goal TEXT NOT NULL,
+          state TEXT NOT NULL,
+          max_hours REAL NOT NULL DEFAULT 8,
+          max_turns INTEGER NOT NULL DEFAULT 60,
+          turns_used INTEGER NOT NULL DEFAULT 0,
+          check_interval_sec INTEGER NOT NULL DEFAULT 120,
+          auto_wake_main INTEGER NOT NULL DEFAULT 1,
+          consecutive_errors INTEGER NOT NULL DEFAULT 0,
+          max_consecutive_errors INTEGER NOT NULL DEFAULT 4,
+          stop_reason TEXT,
+          next_wake_at INTEGER,
+          started_at INTEGER NOT NULL,
+          deadline_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS missions_active ON missions(ws, state, updated_at);
         CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
           ws UNINDEXED, entity_type UNINDEXED, entity_id UNINDEXED, title, body, tokenize='unicode61');
       `);
       this.ensureColumn('roles', 'platform', `TEXT NOT NULL DEFAULT '${PLATFORM}'`);
       this.ensureColumn('memories', 'platform', `TEXT NOT NULL DEFAULT '${PLATFORM}'`);
+      this.ensureColumn('workspace_state', 'archive_dir', 'TEXT');
+      if (prevVer > 0 && prevVer < 4) {
+        // Lift the old hardcoded 3-slot cap to unlimited (0) on upgrade.
+        this.exec('UPDATE workspace_state SET max_slots=0 WHERE max_slots=3');
+      }
       if (prevVer < 2) {
         this.rebuildSearchIndex();
       }
@@ -240,7 +312,7 @@ class Ledger {
       this.reindexEntity(a.ws, 'agent', a.id, a.name, [a.chat || '', a.note, a.summary, a.tags].join('\n'));
     }
     for (const r of this.all('SELECT * FROM runs')) {
-      this.reindexEntity(r.ws, 'run', r.id, r.prompt.slice(0, 120), [r.prompt, r.answer || '', r.error || '', r.review || ''].join('\n'));
+      this.reindexEntity(r.ws, 'run', r.id, r.prompt.slice(0, 120), [r.prompt, r.reasoning || '', r.answer || '', r.error || '', r.review || ''].join('\n'));
     }
     for (const rl of this.all('SELECT * FROM roles')) {
       this.reindexEntity(rl.ws, 'role', rl.id, `${rl.name} (${rl.slug})`, [rl.description, rl.instructions, rl.constraints, rl.tags].join('\n'));
@@ -253,13 +325,461 @@ class Ledger {
     }
   }
 
+  // --- Permanent disk archive (human-readable Markdown + structured JSON, outside %TEMP%) ---
+  effectiveArchiveDir(ws) {
+    const st = this.one('SELECT archive_dir FROM workspace_state WHERE ws=?', ws);
+    return st?.archive_dir || this.archiveDir || null;
+  }
+  agentArchivePath(ws, a) {
+    const root = this.effectiveArchiveDir(ws);
+    if (!root || !a) return null;
+    return path.join(root, ws, 'agents', `${safeSlug(a.name)}_${a.id.slice(0, 12)}`);
+  }
+  safeArchive(fn) {
+    try { return fn(); } catch { return null; }
+  }
+  archiveIndex(ws) {
+    const root = this.effectiveArchiveDir(ws);
+    if (!root) return null;
+    const wsDir = path.join(root, ws);
+    const agents = this.all('SELECT * FROM agents WHERE ws=? ORDER BY updated DESC', ws).map(a => this.card(a));
+    const missions = this.all('SELECT * FROM missions WHERE ws=? ORDER BY updated_at DESC LIMIT 20', ws);
+    const lines = [
+      `# ClickUpAgents Archive · Workspace ${ws}`,
+      '',
+      `- Платформа: \`${PLATFORM}\``,
+      `- Обновлено: \`${iso(this.now())}\``,
+      `- Агентов: **${agents.length}**`,
+      '',
+      '## Субагенты',
+      '',
+      '| Имя | Роль | Статус | Чат | Запусков | Папка |',
+      '|---|---|---|---|---:|---|',
+    ];
+    for (const a of agents) {
+      const folder = `agents/${safeSlug(a.name)}_${a.agentId.slice(0, 12)}`;
+      lines.push(`| ${a.name.replace(/\|/g, '/')} | ${a.roleSlug || '-'} | ${a.status} | ${a.conversationId || '-'} | ${a.turns} | [открыть](${folder}/README.md) |`);
+    }
+    if (missions.length) {
+      lines.push('', '## Миссии', '', '| ID | Статус | Циклов | Цель |', '|---|---|---:|---|');
+      for (const m of missions) {
+        lines.push(`| [${m.id}](missions/${m.id}.md) | ${m.state} | ${m.turns_used}/${m.max_turns} | ${clip(m.goal, 90).replace(/\|/g, '/')} |`);
+      }
+    }
+    writeFileAtomic(path.join(wsDir, 'INDEX.md'), lines.join('\n') + '\n');
+    return wsDir;
+  }
+  archiveAgent(ws, ref, updateIndex = true) {
+    const root = this.effectiveArchiveDir(ws);
+    if (!root) return null;
+    const a = this.agent(ws, ref);
+    const dir = this.agentArchivePath(ws, a);
+    const card = this.card(a);
+    const mems = this.listMemories(ws, a.id, true).memories;
+    const trans = this.transcript(ws, a.id, 0, 200).messages;
+    const runs = this.all('SELECT seq,id,kind,state,prompt,reasoning,answer,error,updated,created FROM runs WHERE agent=? ORDER BY seq ASC', a.id);
+    writeFileAtomic(path.join(dir, 'profile.json'), JSON.stringify({ ...card, archivedAt: iso(this.now()), totalRuns: runs.length }, null, 2));
+    const md = [
+      `# ${a.name}`,
+      '',
+      `- **ID агента:** \`${a.id}\``,
+      `- **Платформа:** \`${PLATFORM}\` · **Workspace:** \`${ws}\``,
+      a.chat ? `- **Чат:** ${urlFor(ws, a.chat)}` : '- **Чат:** ещё не создан',
+      card.roleName ? `- **Роль:** ${card.roleName} (\`${card.roleSlug}\` v${card.roleVersion || 1})` : '- **Роль:** -',
+      `- **Статус:** \`${card.status}\` · **Запусков:** ${card.turns}`,
+      a.summary ? `- **Резюме:** ${a.summary}` : '',
+      a.note ? `- **Заметка:** ${a.note}` : '',
+      '',
+      '## История запусков',
+      '',
+    ].filter(x => x !== '');
+    for (const r of runs) {
+      const f = `runs/${String(r.seq).padStart(3, '0')}_${r.id}.md`;
+      md.push(`- [${String(r.seq).padStart(3, '0')} · ${r.kind}/${r.state}](${f}) — ${clip(r.prompt, 110)} (${iso(r.updated)})`);
+    }
+    writeFileAtomic(path.join(dir, 'README.md'), md.join('\n') + '\n');
+    const memLines = [`# Память агента: ${a.name}`, ''];
+    for (const m of mems) {
+      memLines.push(`- [${m.pinned ? 'PIN ' : ''}${m.kind}${m.supersededBy ? ' (заменено)' : ''}] ${m.content}`);
+    }
+    writeFileAtomic(path.join(dir, 'memories.md'), memLines.join('\n') + '\n');
+    if (trans.length) {
+      writeFileAtomic(path.join(dir, 'transcript.json'), JSON.stringify({ agentId: a.id, name: a.name, conversationId: a.chat, messages: trans }, null, 2));
+      const tLines = [`# Переписка: ${a.name}`, ''];
+      for (const m of trans) {
+        tLines.push(`## ${m.role === 'assistant' ? (m.model || m.author || 'Assistant') : (m.author || 'User')} · ${m.tsText || m.messageId}`, '', m.content, '');
+      }
+      writeFileAtomic(path.join(dir, 'transcript.md'), tLines.join('\n'));
+    }
+    if (updateIndex) this.archiveIndex(ws);
+    return dir;
+  }
+  archiveRun(ws, runId) {
+    const root = this.effectiveArchiveDir(ws);
+    if (!root) return null;
+    const r = this.one('SELECT * FROM runs WHERE ws=? AND id=?', ws, runId);
+    if (!r) return null;
+    const a = this.agent(ws, r.agent);
+    const dir = this.agentArchivePath(ws, a);
+    const stem = `${String(r.seq).padStart(3, '0')}_${r.id}`;
+    let msgsAfter = [];
+    if (r.messages_after) { try { msgsAfter = JSON.parse(r.messages_after); } catch { msgsAfter = []; } }
+    const obj = {
+      platform: PLATFORM, workspace: ws, runId: r.id, seq: r.seq,
+      agentId: a.id, agentName: a.name, conversationId: a.chat, url: urlFor(ws, a.chat),
+      kind: r.kind, status: r.state, model: r.model, effort: r.effort,
+      prompt: r.prompt, wirePrompt: r.wire_prompt || null,
+      reasoning: r.reasoning || null, answer: r.answer || null,
+      messagesAfter: msgsAfter, error: r.error || null, review: r.review || null,
+      createdAt: iso(r.created), updatedAt: iso(r.updated),
+    };
+    writeFileAtomic(path.join(dir, 'runs', stem + '.json'), JSON.stringify(obj, null, 2));
+    const md = [
+      `# Запуск #${r.seq} · ${r.id}`,
+      '',
+      `- **Агент:** ${a.name} (\`${a.id}\`)`,
+      `- **Статус:** \`${r.state}\` · **Тип:** \`${r.kind}\``,
+      a.chat ? `- **Чат:** ${urlFor(ws, a.chat)}` : '',
+      r.model ? `- **Модель:** ${r.model} · ${r.effort || ''}` : '',
+      `- **Создан:** \`${iso(r.created)}\` · **Обновлён:** \`${iso(r.updated)}\``,
+      '',
+      '## Задание',
+      '',
+      r.prompt,
+      '',
+    ].filter(x => x !== undefined);
+    if (r.reasoning) {
+      md.push('## Рассуждения / шаги', '', r.reasoning, '');
+    }
+    if (msgsAfter.length) {
+      md.push(`## Все сообщения после задачи (${msgsAfter.length})`, '');
+      for (const m of msgsAfter) {
+        md.push(`### ${m.role === 'assistant' ? (m.model || m.author || 'Assistant') : (m.author || 'User')} · ${m.tsText || m.messageId}`);
+        if (m.reasoning) md.push('', '<details><summary>Рассуждения</summary>', '', m.reasoning, '', '</details>');
+        md.push('', m.content || '', '');
+      }
+    }
+    if (r.answer) md.push('## Итоговый ответ', '', r.answer, '');
+    if (r.error) md.push('## Ошибка', '', r.error, '');
+    writeFileAtomic(path.join(dir, 'runs', stem + '.md'), md.join('\n'));
+    this.archiveAgent(ws, a.id, true);
+    return path.join(dir, 'runs', stem + '.md');
+  }
+  archiveMission(ws, missionId) {
+    const root = this.effectiveArchiveDir(ws);
+    if (!root) return null;
+    const m = this.one('SELECT * FROM missions WHERE ws=? AND id=?', ws, missionId);
+    if (!m) return null;
+    const dir = path.join(root, ws, 'missions');
+    const card = this.missionCard(m);
+    writeFileAtomic(path.join(dir, `${m.id}.json`), JSON.stringify(card, null, 2));
+    const md = [
+      `# Миссия ${m.id}`,
+      '',
+      `- **Статус:** \`${m.state}\``,
+      `- **Циклов:** ${m.turns_used} / ${m.max_turns}`,
+      `- **Дедлайн:** \`${iso(m.deadline_at)}\` (${m.max_hours} ч)`,
+      m.stop_reason ? `- **Причина остановки:** ${m.stop_reason}` : '',
+      '',
+      '## Цель',
+      '',
+      m.goal,
+      '',
+    ].filter(x => x !== undefined);
+    writeFileAtomic(path.join(dir, `${m.id}.md`), md.join('\n'));
+    this.archiveIndex(ws);
+    return path.join(dir, `${m.id}.md`);
+  }
+  syncArchiveAll(ws, target = null) {
+    const root = this.effectiveArchiveDir(ws);
+    check(root, 'Архив отключён для in-memory базы');
+    if (target) {
+      const a = this.agent(ws, target);
+      const runs = this.all('SELECT id FROM runs WHERE ws=? AND agent=? ORDER BY seq ASC', ws, a.id);
+      for (const r of runs) this.archiveRun(ws, r.id);
+      const dir = this.archiveAgent(ws, a.id, true);
+      return { ok: true, platform: PLATFORM, workspace: ws, archiveDir: root, agentPath: dir, runsArchived: runs.length };
+    }
+    const agents = this.all('SELECT id FROM agents WHERE ws=?', ws);
+    let runsArchived = 0;
+    for (const a of agents) {
+      const runs = this.all('SELECT id FROM runs WHERE ws=? AND agent=? ORDER BY seq ASC', ws, a.id);
+      for (const r of runs) { this.archiveRun(ws, r.id); runsArchived++; }
+      this.archiveAgent(ws, a.id, false);
+    }
+    const missions = this.all('SELECT id FROM missions WHERE ws=?', ws);
+    for (const m of missions) this.archiveMission(ws, m.id);
+    const wsDir = this.archiveIndex(ws);
+    return { ok: true, platform: PLATFORM, workspace: ws, archiveDir: root, workspacePath: wsDir, agentsArchived: agents.length, runsArchived, missionsArchived: missions.length };
+  }
+
+  // --- Subagent @ping event bus (inbox) ---
+  pushInbox(ws, { fromAgent = null, fromName = null, runId = null, kind = 'ping', priority = 'normal', message, payload = null }) {
+    const k = INBOX_KINDS.includes(kind) ? kind : 'ping';
+    const pr = INBOX_PRIORITIES.includes(priority) ? priority : 'normal';
+    const msg = text(String(message || '').trim() || k, 'Сообщение', 8000);
+    const id = uuid('evt'), t = this.now();
+    this.exec(`INSERT INTO inbox_events(id,ws,platform,from_agent,from_name,run_id,kind,priority,message,payload,created,acked_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+    id, ws, PLATFORM, fromAgent, fromName, runId, k, pr, msg, payload ? JSON.stringify(payload) : null, t);
+    this.log(ws, fromAgent, id, `inbox_${k}`);
+    return { eventId: id, platform: PLATFORM, workspace: ws, kind: k, priority: pr, fromAgent, fromName, runId, message: msg, createdAt: iso(t) };
+  }
+  notifyParent(ws, spec = {}) {
+    check(spec && typeof spec === 'object', 'Нужен объект уведомления');
+    let fromAgent = null, fromName = null;
+    if (spec.agent) {
+      const a = this.agent(ws, text(spec.agent, 'Агент', 500));
+      fromAgent = a.id; fromName = a.name;
+    } else if (spec.fromName) {
+      fromName = text(spec.fromName, 'Имя', 90);
+    }
+    return this.pushInbox(ws, {
+      fromAgent, fromName,
+      runId: spec.runId || null,
+      kind: spec.kind || 'ping',
+      priority: spec.priority || 'normal',
+      message: spec.message,
+      payload: spec.payload || null,
+    });
+  }
+  pollInbox(ws, opts = {}) {
+    this.checkMissionStoppers(ws);
+    const watch = Array.isArray(opts.watch) ? opts.watch.map(x => String(x || '').trim()).filter(Boolean) : [];
+    const ack = opts.ack !== false;
+    return this.tx(() => {
+      const rows = this.all('SELECT * FROM inbox_events WHERE ws=? AND acked_at IS NULL ORDER BY seq ASC LIMIT 50', ws);
+      const events = rows.map(e => ({
+        eventId: e.id, platform: e.platform || PLATFORM, workspace: ws,
+        fromAgent: e.from_agent, fromName: e.from_name, runId: e.run_id,
+        kind: e.kind, priority: e.priority, message: e.message,
+        payload: e.payload ? (() => { try { return JSON.parse(e.payload); } catch { return e.payload; } })() : null,
+        createdAt: iso(e.created),
+      }));
+      if (ack && rows.length) {
+        const t = this.now();
+        const upd = this.db.prepare('UPDATE inbox_events SET acked_at=? WHERE id=?');
+        for (const r of rows) upd.run(t, r.id);
+      }
+      const watched = [];
+      for (const w of watch) {
+        try {
+          const rep = this.report(ws, w, false);
+          watched.push(rep);
+        } catch { /* ignore unknown watch entry */ }
+      }
+      const watchedDone = watched.filter(r => !ACTIVE.includes(r.status));
+      const activeRuns = this.all("SELECT id,agent,state,updated,expires FROM runs WHERE ws=? AND state IN ('queued','claimed','armed','running') ORDER BY seq DESC", ws)
+        .map(r => ({ runId: r.id, agentId: r.agent, status: r.state, updatedAt: iso(r.updated), deadline: iso(r.expires) }));
+      const activeMission = this.activeMission(ws);
+      return {
+        ok: true, platform: PLATFORM, workspace: ws,
+        events, watched, watchedDone, activeRuns, activeMission,
+        woke: events.length > 0 || watchedDone.length > 0,
+      };
+    });
+  }
+
+  // --- Live steering queue (send follow-up into a thinking subagent without stopping) ---
+  queueSteer(ws, ref, message) {
+    return this.tx(() => {
+      const a = this.agent(ws, text(ref, 'Агент', 500));
+      const msg = text(message, 'Сообщение для steer', 12000);
+      const cur = this.one("SELECT id,state FROM runs WHERE ws=? AND agent=? AND state IN ('queued','claimed','armed','running') ORDER BY seq DESC LIMIT 1", ws, a.id);
+      const id = uuid('str'), t = this.now();
+      this.exec(`INSERT INTO steer_queue(id,ws,agent,run_id,message,state,created) VALUES(?,?,?,?,?,'pending',?)`,
+        id, ws, a.id, cur?.id || null, msg, t);
+      this.log(ws, a.id, id, 'steer_queued');
+      return {
+        ok: true, platform: PLATFORM, workspace: ws, steerId: id,
+        agentId: a.id, name: a.name, runId: cur?.id || null,
+        runStatus: cur?.state || 'idle', state: 'pending', createdAt: iso(t),
+      };
+    });
+  }
+  pendingSteersFor(ws, agentId) {
+    return this.all("SELECT id,run_id,message,created FROM steer_queue WHERE ws=? AND agent=? AND state='pending' ORDER BY seq ASC LIMIT 10", ws, agentId)
+      .map(s => ({ id: s.id, runId: s.run_id, message: s.message, createdAt: iso(s.created) }));
+  }
+  ackSteer(ws, steerId, ok, error = null) {
+    return this.tx(() => {
+      const s = this.one('SELECT * FROM steer_queue WHERE ws=? AND id=?', ws, text(steerId, 'steerId', 64));
+      check(s, 'Steer-сообщение не найдено', 404);
+      const t = this.now();
+      const state = ok ? 'sent' : 'failed';
+      this.exec('UPDATE steer_queue SET state=?, error=?, sent_at=? WHERE id=?', state, error ? clip(error, 500) : null, t, s.id);
+      this.log(ws, s.agent, s.id, `steer_${state}`);
+      return { ok: true, steerId: s.id, state };
+    });
+  }
+
+  // --- Overnight autonomous mission supervisor with hard stoppers ---
+  missionCard(m) {
+    if (!m) return null;
+    return {
+      id: m.id, platform: m.platform || PLATFORM, workspace: m.ws,
+      adminChat: m.admin_chat || null, goal: m.goal, state: m.state,
+      maxHours: m.max_hours, maxTurns: m.max_turns, turnsUsed: m.turns_used,
+      checkIntervalSec: m.check_interval_sec, autoWakeMain: !!m.auto_wake_main,
+      consecutiveErrors: m.consecutive_errors, maxConsecutiveErrors: m.max_consecutive_errors,
+      stopReason: m.stop_reason || null,
+      nextWakeAt: iso(m.next_wake_at),
+      startedAt: iso(m.started_at), deadlineAt: iso(m.deadline_at), updatedAt: iso(m.updated_at),
+    };
+  }
+  activeMission(ws) {
+    const m = this.one("SELECT * FROM missions WHERE ws=? AND state IN ('active','paused') ORDER BY updated_at DESC LIMIT 1", ws);
+    return this.missionCard(m);
+  }
+  missionStart(ws, spec = {}) {
+    check(spec && typeof spec === 'object', 'Нужен объект миссии');
+    const goal = text(spec.goal, 'Цель миссии', 8000);
+    const maxHours = Number(spec.maxHours ?? spec.max_hours ?? 8);
+    check(Number.isFinite(maxHours) && maxHours >= 0.1 && maxHours <= 168, 'maxHours: от 0.1 до 168');
+    const maxTurns = Number(spec.maxTurns ?? spec.max_turns ?? 60);
+    check(Number.isInteger(maxTurns) && maxTurns >= 1 && maxTurns <= 2000, 'maxTurns: целое от 1 до 2000');
+    const interval = Number(spec.checkIntervalSec ?? spec.check_interval_sec ?? 120);
+    check(Number.isInteger(interval) && interval >= 15 && interval <= 3600, 'checkIntervalSec: целое от 15 до 3600');
+    const maxErr = Number(spec.maxConsecutiveErrors ?? spec.max_consecutive_errors ?? 4);
+    check(Number.isInteger(maxErr) && maxErr >= 1 && maxErr <= 50, 'maxConsecutiveErrors: от 1 до 50');
+    const autoWake = spec.autoWakeMain ?? spec.auto_wake_main;
+    const autoWakeInt = autoWake === false ? 0 : 1;
+    let adminChat = spec.admin || spec.adminChat || null;
+    if (adminChat) adminChat = chatId(ws, adminChat);
+    else adminChat = this.wsState(ws).last_admin || null;
+    let createdId = null;
+    const res = this.tx(() => {
+      const existing = this.one("SELECT id FROM missions WHERE ws=? AND state IN ('active','paused')", ws);
+      if (existing) {
+        if (spec.replace) {
+          this.exec("UPDATE missions SET state='stopped', stop_reason='Заменена новой миссией', updated_at=? WHERE id=?", this.now(), existing.id);
+        } else {
+          check(false, `Уже есть активная миссия ${existing.id}. Сначала остановите/завершите её или передайте replace=true.`, 409);
+        }
+      }
+      const id = uuid('mis'), t = this.now();
+      const deadline = t + Math.round(maxHours * 3600000);
+      this.exec(`INSERT INTO missions(id,ws,platform,admin_chat,goal,state,max_hours,max_turns,turns_used,check_interval_sec,auto_wake_main,consecutive_errors,max_consecutive_errors,stop_reason,next_wake_at,started_at,deadline_at,updated_at)
+        VALUES(?,?,?,?,?,'active',?,?,0,?,?,0,?,NULL,?,?,?,?)`,
+      id, ws, PLATFORM, adminChat, goal, maxHours, maxTurns, interval, autoWakeInt, maxErr, t + interval * 1000, t, deadline, t);
+      createdId = id;
+      this.log(ws, null, id, 'mission_started');
+      return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', id));
+    });
+    if (createdId) this.safeArchive(() => this.archiveMission(ws, createdId));
+    return res;
+  }
+  missionControl(ws, action, note = '') {
+    const res = this.tx(() => {
+      const m = this.one("SELECT * FROM missions WHERE ws=? ORDER BY updated_at DESC LIMIT 1", ws);
+      if (action === 'status') return this.missionCard(m);
+      check(m, 'Нет миссий в этом workspace', 404);
+      const t = this.now();
+      if (action === 'tick') {
+        check(m.state === 'active', `Миссия ${m.id} не активна (${m.state})`, 409);
+        const turns = m.turns_used + 1;
+        this.exec('UPDATE missions SET turns_used=?, consecutive_errors=0, next_wake_at=?, updated_at=? WHERE id=?',
+          turns, t + m.check_interval_sec * 1000, t, m.id);
+        this.log(ws, null, m.id, 'mission_tick');
+        this.checkMissionStoppers(ws);
+        return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', m.id));
+      }
+      if (action === 'complete') {
+        this.exec("UPDATE missions SET state='completed', stop_reason=?, next_wake_at=NULL, updated_at=? WHERE id=?",
+          note ? clip(note, 1000) : 'Завершено главным агентом', t, m.id);
+        this.log(ws, null, m.id, 'mission_completed');
+        return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', m.id));
+      }
+      if (action === 'stop') {
+        this.exec("UPDATE missions SET state='stopped', stop_reason=?, next_wake_at=NULL, updated_at=? WHERE id=?",
+          note ? clip(note, 1000) : 'Остановлено вручную', t, m.id);
+        this.log(ws, null, m.id, 'mission_stopped');
+        this.pushInbox(ws, { kind: 'stopper', priority: 'urgent', message: `Миссия ${m.id} остановлена: ${note || 'вручную'}` });
+        return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', m.id));
+      }
+      if (action === 'pause') {
+        check(m.state === 'active', 'Можно поставить на паузу только активную миссию', 409);
+        this.exec("UPDATE missions SET state='paused', updated_at=? WHERE id=?", t, m.id);
+        this.log(ws, null, m.id, 'mission_paused');
+        return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', m.id));
+      }
+      if (action === 'resume') {
+        check(m.state === 'paused', 'Можно возобновить только миссию на паузе', 409);
+        this.exec("UPDATE missions SET state='active', next_wake_at=?, updated_at=? WHERE id=?",
+          t + m.check_interval_sec * 1000, t, m.id);
+        this.log(ws, null, m.id, 'mission_resumed');
+        return this.missionCard(this.one('SELECT * FROM missions WHERE id=?', m.id));
+      }
+      check(false, `Неизвестное действие миссии: ${action}`);
+    });
+    if (res?.id && action !== 'status') this.safeArchive(() => this.archiveMission(ws, res.id));
+    return res;
+  }
+  checkMissionStoppers(ws) {
+    const m = this.one("SELECT * FROM missions WHERE ws=? AND state='active' LIMIT 1", ws);
+    if (!m) return null;
+    const t = this.now();
+    let reason = null;
+    if (t >= m.deadline_at) reason = `Достигнут лимит времени миссии (${m.max_hours} ч)`;
+    else if (m.turns_used >= m.max_turns) reason = `Достигнут лимит циклов миссии (${m.max_turns})`;
+    else if (m.consecutive_errors >= m.max_consecutive_errors) reason = `Сработал стоппер по серии ошибок (${m.consecutive_errors})`;
+    if (!reason) return null;
+    this.exec("UPDATE missions SET state='stopped', stop_reason=?, next_wake_at=NULL, updated_at=? WHERE id=?", reason, t, m.id);
+    this.log(ws, null, m.id, 'mission_stopped');
+    this.pushInbox(ws, { kind: 'stopper', priority: 'urgent', message: `[STOPPER] Миссия ${m.id}: ${reason}` });
+    this.safeArchive(() => this.archiveMission(ws, m.id));
+    return reason;
+  }
+  takeWakeJob(ws, admin = null) {
+    if (this.checkMissionStoppers(ws)) return null;
+    const m = this.one("SELECT * FROM missions WHERE ws=? AND state='active' AND auto_wake_main=1 LIMIT 1", ws);
+    if (!m) return null;
+    const targetChat = m.admin_chat || admin || this.wsState(ws).last_admin || null;
+    if (!targetChat) return null;
+    if (this.one('SELECT 1 FROM agents WHERE ws=? AND chat=?', ws, targetChat)) return null;
+    const t = this.now();
+    const last = this.lastWakeDispatch.get(ws) || 0;
+    if (t - last < 15000) return null;
+    const unacked = this.one('SELECT count(*) n FROM inbox_events WHERE ws=? AND acked_at IS NULL', ws).n;
+    const timerDue = m.next_wake_at != null && t >= m.next_wake_at;
+    if (!unacked && !timerDue) return null;
+    this.lastWakeDispatch.set(ws, t);
+    const activeCount = this.one("SELECT count(*) n FROM runs WHERE ws=? AND state IN ('claimed','armed','running')", ws).n;
+    const prompt = `[WAKEUP миссии ${m.id}] Цикл ${m.turns_used + 1}/${m.max_turns}. Цель: ${clip(m.goal, 260)}. Новых событий в inbox: ${unacked}. Активных субагентов: ${activeCount}. Вызови clickup_sleep_wait(timeout_sec=50) чтобы забрать события, проверь прогресс, при необходимости отправь задачи/steer и вызови clickup_mission(action="tick") или clickup_mission(action="complete").`;
+    return {
+      id: uuid('wake'),
+      kind: 'wake',
+      platform: PLATFORM,
+      workspace: ws,
+      missionId: m.id,
+      conversationId: targetChat,
+      prompt,
+    };
+  }
+  wakeAck(ws, missionId, ok, skipped = false) {
+    const m = this.one('SELECT * FROM missions WHERE ws=? AND id=?', ws, missionId);
+    if (!m || m.state !== 'active') return { ok: true, state: m?.state || 'none' };
+    const t = this.now();
+    if (skipped) {
+      this.exec('UPDATE missions SET next_wake_at=?, updated_at=? WHERE id=?', t + 30000, t, m.id);
+      return { ok: true, skipped: true };
+    }
+    const turns = ok ? m.turns_used + 1 : m.turns_used;
+    const errs = ok ? 0 : m.consecutive_errors + 1;
+    this.exec('UPDATE missions SET turns_used=?, consecutive_errors=?, next_wake_at=?, updated_at=? WHERE id=?',
+      turns, errs, t + m.check_interval_sec * 1000, t, m.id);
+    this.checkMissionStoppers(ws);
+    this.safeArchive(() => this.archiveMission(ws, m.id));
+    return { ok: true, turnsUsed: turns };
+  }
+
   // --- Workspace state, persisted config & capabilities ---
   wsState(ws) {
     const row = this.one('SELECT * FROM workspace_state WHERE ws=?', ws);
     if (row) return row;
     return {
       ws, platform: PLATFORM, last_admin: null, last_model: null, last_effort: null,
-      last_poll_at: null, ext_version: null, max_slots: DEFAULT_CAP, updated: this.now(),
+      last_poll_at: null, ext_version: null, max_slots: DEFAULT_CAP, archive_dir: null, updated: this.now(),
     };
   }
   recordPoll(ws, { admin = null, cfg = null, extVersion = null, forceWrite = false } = {}) {
@@ -297,7 +817,7 @@ class Ledger {
       let maxSlots = prev.max_slots ?? DEFAULT_CAP;
       if (patch.maxSlots != null || patch.max_slots != null) {
         const raw = Number(patch.maxSlots ?? patch.max_slots);
-        check(Number.isInteger(raw) && raw >= 1 && raw <= MAX_CAP, `maxSlots: целое число от 1 до ${MAX_CAP}`);
+        check(Number.isInteger(raw) && raw >= 0 && raw <= MAX_CAP, `maxSlots: целое число от 0 (безлимит) до ${MAX_CAP}`);
         maxSlots = raw;
       }
       let model = prev.last_model || null, effort = prev.last_effort || null;
@@ -343,7 +863,11 @@ class Ledger {
       config: cfgObj,
       activeSlots,
       maxSlots,
-      freeSlots: Math.max(0, maxSlots - activeSlots),
+      unlimitedSlots: maxSlots === 0,
+      freeSlots: maxSlots === 0 ? null : Math.max(0, maxSlots - activeSlots),
+      archiveDir: this.effectiveArchiveDir(ws),
+      unackedEventsCount: this.one('SELECT count(*) n FROM inbox_events WHERE ws=? AND acked_at IS NULL', ws).n,
+      activeMission: this.activeMission(ws),
       agentsCount: this.one('SELECT count(*) n FROM agents WHERE ws=?', ws).n,
       rolesCount: this.one('SELECT count(*) n FROM roles WHERE ws=?', ws).n,
     };
@@ -623,7 +1147,7 @@ class Ledger {
     });
   }
   queue(ws, items, admin = null) {
-    check(Array.isArray(items) && items.length && items.length <= 20, 'В одном пакете от 1 до 20 поручений');
+    check(Array.isArray(items) && items.length && items.length <= 100, 'В одном пакете от 1 до 100 поручений');
     if (admin) admin = chatId(ws, admin);
     return this.tx(() => items.map(item => {
       check(item && typeof item === 'object' && !Array.isArray(item), 'Некорректный элемент пакета');
@@ -877,7 +1401,7 @@ class Ledger {
     this.exec(`UPDATE runs SET ${Object.keys(data).map(k => k + '=?').join(',')} WHERE id=?`, ...Object.values(data), r.id);
     if (state === 'completed' || state === 'failed' || state === 'check' || state === 'reviewed') {
       const fresh = this.one('SELECT * FROM runs WHERE id=?', r.id);
-      this.reindexEntity(r.ws, 'run', r.id, fresh.prompt.slice(0, 120), [fresh.prompt, fresh.answer || '', fresh.error || '', fresh.review || ''].join('\n'));
+      this.reindexEntity(r.ws, 'run', r.id, fresh.prompt.slice(0, 120), [fresh.prompt, fresh.reasoning || '', fresh.answer || '', fresh.error || '', fresh.review || ''].join('\n'));
     }
     this.log(r.ws, r.agent, r.id, state);
   }
@@ -885,27 +1409,36 @@ class Ledger {
     return this.tx(() => {
       const r = this.run(ws, text(b.id, 'runId', 64));
       check(r.lease && r.lease === b.lease && (r.admin || null) === (b.admin || null), 'Не та вкладка или выдача задания', 403);
-      if (r.state !== 'running') return { ok: true, state: r.state, active: false };
+      const steers = this.pendingSteersFor(ws, r.agent);
+      if (r.state !== 'running') return { ok: true, state: r.state, active: false, steers };
       const t = this.now();
       const maxEnd = r.created + MAX_RUN_MS;
-      check(t < maxEnd, 'Превышен максимальный лимит выполнения задания (24 часа)', 409);
+      check(t < maxEnd, 'Превышен максимальный лимит выполнения задания (7 дней)', 409);
       const nextExpires = Math.min(maxEnd, t + TTL.running);
       this.exec('UPDATE runs SET expires=?, updated=? WHERE id=?', nextExpires, t, r.id);
-      return { ok: true, state: 'running', active: true, deadline: iso(nextExpires) };
+      return { ok: true, state: 'running', active: true, deadline: iso(nextExpires), steers };
     });
   }
   sweep() {
     if (!this.one('SELECT 1 FROM runs WHERE expires<=? LIMIT 1', this.now())) return;
+    const touched = [];
     this.tx(() => {
       for (const r of this.all('SELECT * FROM runs WHERE expires<=?', this.now())) {
         const maybe = r.kind !== 'sync' && ['armed', 'running'].includes(r.state);
-        this.move(r, maybe ? 'check' : 'failed', {
-          error: maybe ? 'Нет подтверждения ответа. Проверьте чат, автоматического повтора не будет.'
-            : r.state === 'queued' ? 'Очередь истекла: проверьте, что фоновый приём расширения включён и мост доступен.'
-              : 'Вкладка не прошла проверку до выполнения.'
+        const state = maybe ? 'check' : 'failed';
+        const error = maybe ? 'Нет подтверждения ответа. Проверьте чат, автоматического повтора не будет.'
+          : r.state === 'queued' ? 'Очередь истекла: проверьте, что фоновый приём расширения включён и мост доступен.'
+            : 'Вкладка не прошла проверку до выполнения.';
+        this.move(r, state, { error });
+        const a = this.one('SELECT name FROM agents WHERE id=?', r.agent);
+        this.pushInbox(r.ws, {
+          fromAgent: r.agent, fromName: a?.name || null, runId: r.id,
+          kind: maybe ? 'blocker' : 'failed', priority: 'high', message: error,
         });
+        touched.push({ ws: r.ws, id: r.id });
       }
     });
+    for (const x of touched) this.safeArchive(() => this.archiveRun(x.ws, x.id));
   }
   take(ws, admin, cfg) {
     if (admin) decimal(admin, 'Главный чат');
@@ -913,9 +1446,9 @@ class Ledger {
       if (admin) check(!this.one('SELECT id FROM agents WHERE ws=? AND chat=?', ws, admin), 'Вкладка агента не может быть главным чатом', 409);
       const st = this.wsState(ws);
       const maxSlots = st.max_slots ?? DEFAULT_CAP;
-      // Parallel inference is fine. Two simultaneous edits of the shared draft are not.
+      // Parallel inference is unlimited when maxSlots === 0. Only the shared new-chat draft is serialized briefly.
       const slots = this.one("SELECT count(*) n, sum(state IN ('claimed','armed') AND kind!='sync') writing FROM runs WHERE ws=? AND state IN ('claimed','armed','running')", ws);
-      if (slots.n >= maxSlots) return null;
+      if (maxSlots > 0 && slots.n >= maxSlots) return null;
       const effAdmin = admin || st.last_admin || null;
       const r = effAdmin
         ? this.one("SELECT * FROM runs WHERE ws=? AND state='queued' AND (admin IS NULL OR admin=?) AND expires>? AND (kind='sync' OR ?=0) ORDER BY seq LIMIT 1",
@@ -942,13 +1475,18 @@ class Ledger {
     this.reindexEntity(r.ws, 'agent', a.id, fresh.name, [chat, fresh.note, fresh.summary, fresh.tags].join('\n'));
   }
   event(ws, op, b) {
-    return this.tx(() => {
+    let archiveId = null;
+    const out = this.tx(() => {
       const r = this.run(ws, text(b.id, 'runId', 64));
       check(r.lease && r.lease === b.lease && (r.admin || null) === (b.admin || null), 'Не та вкладка или выдача задания', 403);
       if (op === 'fail') {
         if (!ACTIVE.includes(r.state)) return { ok: true, state: r.state };
         const state = (r.kind === 'sync' || r.state === 'claimed') ? 'failed' : 'check';
-        this.move(r, state, { error: text(b.error, 'Ошибка', 1500) });
+        const errMsg = text(b.error, 'Ошибка', 1500);
+        this.move(r, state, { error: errMsg });
+        const a = this.one('SELECT name FROM agents WHERE id=?', r.agent);
+        this.pushInbox(ws, { fromAgent: r.agent, fromName: a?.name || null, runId: r.id, kind: state === 'check' ? 'blocker' : 'failed', priority: 'high', message: errMsg });
+        archiveId = r.id;
         return { ok: true, state };
       }
       check(r.model.toLowerCase() === b.model.toLowerCase() && r.effort === b.effort, 'Изменились модель или effort', 409);
@@ -965,17 +1503,57 @@ class Ledger {
         check(r.state === 'armed' && r.expires > this.now(), 'Отправка не была подтверждена вовремя', 409);
         check(!this.one('SELECT 1 FROM runs WHERE ws=? AND user_msg=?', ws, user), 'Старая реплика не подходит для нового поручения', 409);
         this.bind(r, chat); this.move(r, 'running', { user_msg: user });
+        archiveId = r.id;
         return { ok: true, state: 'running' };
       }
       check(op === 'done', 'Неизвестная операция', 404);
       const reply = decimal(b.answerMessageId, 'ID ответа'), answer = text(b.answer, 'Ответ', 500000);
+      const reasoning = b.reasoning ? String(b.reasoning).replace(/\r\n?/g, '\n').trim().slice(0, 500000) : null;
+      const messagesAfter = Array.isArray(b.messagesAfter) ? b.messagesAfter.slice(0, 100).map(m => ({
+        messageId: String(m?.messageId || '').slice(0, 32),
+        role: m?.role === 'user' ? 'user' : 'assistant',
+        author: String(m?.author || '').slice(0, 120),
+        model: m?.model ? String(m.model).slice(0, 80) : null,
+        stepsSummary: m?.stepsSummary ? String(m.stepsSummary).slice(0, 160) : null,
+        reasoning: m?.reasoning ? String(m.reasoning).replace(/\r\n?/g, '\n').trim().slice(0, 200000) : null,
+        content: String(m?.content || '').replace(/\r\n?/g, '\n').trim().slice(0, 200000),
+        tsText: String(m?.tsText || '').slice(0, 80),
+      })) : [];
       check(user === r.user_msg && user !== reply && chat === this.agent(ws, r.agent).chat, 'Нет связи с новой репликой', 409);
       if (r.state === 'completed') { check(r.answer_msg === reply && r.answer === answer, 'Другой результат уже сохранён', 409); return { ok: true, state: r.state }; }
       check(r.state === 'running' && r.expires > this.now(), 'Результат опоздал. Проверьте чат.', 409);
       check(!this.one('SELECT 1 FROM runs WHERE ws=? AND answer_msg=?', ws, reply), 'Ответ уже использован', 409);
-      this.move(r, 'completed', { answer, answer_msg: reply });
+      this.move(r, 'completed', {
+        answer, answer_msg: reply,
+        reasoning: reasoning || null,
+        messages_after: messagesAfter.length ? JSON.stringify(messagesAfter) : null,
+      });
+      // Mirror post-task messages into the transcript table so transcript is always fresh.
+      if (messagesAfter.length) {
+        const t = this.now();
+        const upsert = this.db.prepare(`INSERT INTO messages(ws,agent,chat,message_id,role,author,model,content,ts_text,synced_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(ws,chat,message_id) DO UPDATE SET
+            role=excluded.role, author=excluded.author, model=excluded.model,
+            content=excluded.content, ts_text=excluded.ts_text, synced_at=excluded.synced_at`);
+        for (const m of messagesAfter) {
+          if (/^[1-9]\d{0,31}$/.test(m.messageId) && m.content) {
+            upsert.run(ws, r.agent, chat, m.messageId, m.role, m.author, m.model, m.content, m.tsText, t);
+            this.reindexEntity(ws, 'message', `${r.agent}:${m.messageId}`, m.author || m.role, m.content);
+          }
+        }
+      }
+      const a = this.one('SELECT name FROM agents WHERE id=?', r.agent);
+      this.pushInbox(ws, {
+        fromAgent: r.agent, fromName: a?.name || null, runId: r.id,
+        kind: 'done', priority: 'normal', message: clip(answer, 320),
+        payload: { conversationId: chat, answerLength: answer.length, reasoningLength: reasoning?.length || 0, messagesAfterCount: messagesAfter.length },
+      });
+      archiveId = r.id;
       return { ok: true, state: 'completed' };
     });
+    if (archiveId) this.safeArchive(() => this.archiveRun(ws, archiveId));
+    return out;
   }
   cancel(ws, id) {
     return this.tx(() => {
@@ -1027,10 +1605,18 @@ class Ledger {
     const agentsPart = this.list(ws, '', 0, 80);
     const rolesPart = this.listRoles(ws).roles.slice(0, 50);
     const memsPart = this.all('SELECT * FROM memories WHERE ws=? AND superseded_by IS NULL ORDER BY pinned DESC, updated DESC LIMIT 50', ws).map(m => this.memoryCard(m));
-    return { ...agentsPart, roles: rolesPart, memories: memsPart, rev: stamp, asOf: iso(this.now()) };
+    return {
+      ...agentsPart, roles: rolesPart, memories: memsPart,
+      activeMission: this.activeMission(ws),
+      unackedEventsCount: this.one('SELECT count(*) n FROM inbox_events WHERE ws=? AND acked_at IS NULL', ws).n,
+      archiveDir: this.effectiveArchiveDir(ws),
+      rev: stamp, asOf: iso(this.now()),
+    };
   }
   report(ws, ref, full = false, start = 0, limit = 500000) {
     const r = this.current(ws, ref), a = this.agent(ws, r.agent), pos = offset(start), end = pos + limit;
+    let msgsAfter = [];
+    if (r.messages_after) { try { msgsAfter = JSON.parse(r.messages_after); } catch { msgsAfter = []; } }
     return {
       platform: r.platform || PLATFORM,
       runId: r.id, agentId: a.id, name: a.name, workspace: ws, conversationId: a.chat, url: urlFor(ws, a.chat),
@@ -1038,6 +1624,11 @@ class Ledger {
       prompt: full ? r.prompt : clip(r.prompt, 500),
       answer: full ? r.answer?.slice(pos, end) ?? null : clip(r.answer, 600),
       answerLength: r.answer?.length || 0,
+      reasoning: full ? (r.reasoning || null) : (r.reasoning ? clip(r.reasoning, 600) : null),
+      reasoningLength: r.reasoning?.length || 0,
+      messagesAfterCount: msgsAfter.length,
+      messagesAfter: full ? msgsAfter : undefined,
+      archivePath: this.agentArchivePath(ws, a),
       next: full && end < (r.answer?.length || 0) ? end : null,
       error: r.error, review: r.review, model: r.model, effort: r.effort,
       userMessageId: r.user_msg, answerMessageId: r.answer_msg,
@@ -1055,7 +1646,11 @@ class Ledger {
 function serverFor(db, secret, onlyWs = null) {
   const expected = Buffer.from('Bearer ' + secret);
   const peers = new Map();
-  const allowed = new Set(['/doctor', '/capabilities', '/next', '/arm', '/started', '/heartbeat', '/done', '/fail', '/synced', '/sync-request', '/history', '/transcript']);
+  const allowed = new Set([
+    '/doctor', '/capabilities', '/next', '/arm', '/started', '/heartbeat',
+    '/steers', '/steer-ack', '/wake-ack', '/mission-stop',
+    '/done', '/fail', '/synced', '/sync-request', '/history', '/transcript',
+  ]);
   const server = http.createServer({ requestTimeout: 12000, headersTimeout: 8000, maxHeaderSize: 8192 }, async (req, res) => {
     const end = (code, x) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Connection': 'close', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(x)); };
     try {
@@ -1076,14 +1671,31 @@ function serverFor(db, secret, onlyWs = null) {
         const st = db.recordPoll(ws, { admin, cfg: validCfg, extVersion: b.extVersion || null });
         const effCfg = validCfg || (st.last_model && st.last_effort ? { model: st.last_model, effort: st.last_effort } : null);
         peers.set(ws, { at: Date.now(), admin: admin || st.last_admin || prevPeer?.admin || null, config: effCfg, extVersion: b.extVersion || prevPeer?.extVersion || null });
-        const job = db.take(ws, admin, b.config || null);
+        const job = db.take(ws, admin, b.config || null) || db.takeWakeJob(ws, admin);
         return end(200, {
           ok: true, v: V, platform: PLATFORM, job, roster: db.roster(ws, b.rev),
           savedConfig: effCfg,
+          activeMission: db.activeMission(ws),
+          unackedEventsCount: db.one('SELECT count(*) n FROM inbox_events WHERE ws=? AND acked_at IS NULL', ws).n,
           warning: !effCfg ? 'Не удалось определить модель и effort главного чата' : undefined,
         });
       }
       if (req.url === '/heartbeat') return end(200, db.heartbeat(ws, b));
+      if (req.url === '/steers') {
+        const r = db.run(ws, text(b.id, 'runId', 64));
+        check(r.lease && r.lease === b.lease, 'Не та выдача задания', 403);
+        return end(200, { ok: true, steers: db.pendingSteersFor(ws, r.agent) });
+      }
+      if (req.url === '/steer-ack') {
+        const r = db.run(ws, text(b.id, 'runId', 64));
+        check(r.lease && r.lease === b.lease, 'Не та выдача задания', 403);
+        return end(200, db.ackSteer(ws, b.steerId, !!b.ok, b.error || null));
+      }
+      if (req.url === '/wake-ack') return end(200, db.wakeAck(ws, text(b.missionId, 'missionId', 64), !!b.ok, !!b.skipped));
+      if (req.url === '/mission-stop') {
+        const m = db.missionControl(ws, 'stop', b.reason || 'Остановлено из панели расширения');
+        return end(200, { ok: true, mission: m, roster: db.roster(ws) });
+      }
       if (req.url === '/history') { if (admin) check(!db.one('SELECT 1 FROM agents WHERE ws=? AND chat=?', ws, admin), 'Это вкладка агента', 403); return end(200, { ok: true, detail: db.history(ws, b.agentId, b.offset) }); }
       if (req.url === '/transcript') { if (admin) check(!db.one('SELECT 1 FROM agents WHERE ws=? AND chat=?', ws, admin), 'Это вкладка агента', 403); return end(200, { ok: true, transcript: db.transcript(ws, b.agentId, b.offset || 0, 100) }); }
       if (req.url === '/sync-request') {
@@ -1227,6 +1839,28 @@ async function main(args) {
       const timer = setInterval(() => db.sweep(), 3000); timer.unref();
       const stop = () => server.close(); process.once('SIGINT', stop); process.once('SIGTERM', stop);
       await new Promise(resolve => server.once('close', resolve)); clearInterval(timer); return;
+    }
+    if (cmd === 'notify') {
+      return out(db.notifyParent(ws, args[0] === '-' ? readJson('-') : { message: args.join(' ') }));
+    }
+    if (cmd === 'inbox') {
+      if (args[0] === '-') return out(db.pollInbox(ws, readJson('-')));
+      return out(db.pollInbox(ws, { ack: !args.includes('--peek') }));
+    }
+    if (cmd === 'steer') {
+      if (args[0] === '-') {
+        const spec = readJson('-');
+        return out(db.queueSteer(ws, spec.agent, spec.message));
+      }
+      return out(db.queueSteer(ws, args[0], args.slice(1).join(' ')));
+    }
+    if (cmd === 'mission') {
+      const sub = args.shift() || 'status';
+      if (sub === 'start') return out(db.missionStart(ws, args[0] === '-' ? readJson('-') : { goal: args.join(' '), admin }));
+      return out(db.missionControl(ws, sub, args.join(' ')));
+    }
+    if (cmd === 'archive') {
+      return out(db.syncArchiveAll(ws, args[0] || null));
     }
     if (cmd === 'config') {
       if (args[0] === '-') return out(db.setWorkspaceConfig(ws, readJson('-')));
@@ -1462,11 +2096,62 @@ async function selftest() {
     assert.equal(caps.platform, 'clickup');
     assert.deepEqual(caps.config, config(cfg));
     assert.equal(caps.maxSlots, DEFAULT_CAP);
+    assert.equal(caps.unlimitedSlots, true);
 
-    // Configurable max_slots
+    // Configurable max_slots + unlimited (0)
     const updCaps = db.setWorkspaceConfig(ws, { maxSlots: 5 });
     assert.equal(updCaps.maxSlots, 5);
-    assert.throws(() => db.setWorkspaceConfig(ws, { maxSlots: 99 }));
+    const unlimCaps = db.setWorkspaceConfig(ws, { maxSlots: 0 });
+    assert.equal(unlimCaps.unlimitedSlots, true);
+    assert.throws(() => db.setWorkspaceConfig(ws, { maxSlots: 9999 }));
+
+    // Permanent disk archive + reasoning + post-task messages + inbox + steer + missions
+    const tmpArch = path.join(os.tmpdir(), `cua-arch-${randomUUID()}`);
+    try {
+      const adb = new Ledger(':memory:', () => clock, { archiveDir: tmpArch });
+      adb.seedRoles(ws);
+      const [arun] = adb.queue(ws, [{ name: 'Архивный', role: 'coder', prompt: 'Посчитай 2+2' }], admin);
+      const aj = adb.take(ws, admin, cfg);
+      adb.event(ws, 'arm', aj);
+      adb.event(ws, 'started', { ...aj, conversationId: '505050', userMessageId: '1001' });
+      const stq = adb.queueSteer(ws, aj.agentId, 'Проверь ещё краевой случай');
+      assert.equal(stq.state, 'pending');
+      const hbWithSteer = adb.heartbeat(ws, aj);
+      assert.equal(hbWithSteer.steers.length, 1);
+      adb.ackSteer(ws, stq.steerId, true);
+      adb.event(ws, 'done', {
+        ...aj, conversationId: '505050', userMessageId: '1001', answerMessageId: '1002',
+        answer: 'Итог: 4', reasoning: 'Шаг 1: сложил 2 и 2. УникальныйМаркерРассуждений77.',
+        messagesAfter: [
+          { messageId: '1002', role: 'assistant', author: 'GPT-6.3 Astra', model: '6.3 Astra', stepsSummary: 'Finished in 2 steps', reasoning: 'Сложение', content: 'Итог: 4', tsText: '20:30' },
+        ],
+      });
+      const rep = adb.report(ws, arun, true);
+      assert.match(rep.reasoning, /УникальныйМаркерРассуждений77/);
+      assert.equal(rep.messagesAfter.length, 1);
+      assert(adb.search(ws, 'УникальныйМаркерРассуждений77').total >= 1);
+      assert(fs.existsSync(path.join(tmpArch, ws, 'INDEX.md')));
+      assert(fs.existsSync(path.join(rep.archivePath, 'README.md')));
+      assert(fs.existsSync(path.join(rep.archivePath, 'transcript.md')));
+      assert(fs.existsSync(path.join(rep.archivePath, 'runs', '001_' + arun + '.md')));
+
+      // @ping event bus + mission lifecycle & stopper
+      adb.notifyParent(ws, { agent: aj.agentId, kind: 'question', priority: 'high', message: 'Нужно подтверждение API' });
+      const polled = adb.pollInbox(ws, { ack: true });
+      assert.equal(polled.woke, true);
+      assert(polled.events.some(e => e.kind === 'question'));
+
+      const mis = adb.missionStart(ws, { goal: 'Ночной прогон тестов', maxHours: 4, maxTurns: 2, checkIntervalSec: 30, admin });
+      assert.equal(mis.state, 'active');
+      adb.missionControl(ws, 'tick');
+      adb.missionControl(ws, 'tick');
+      const stopped = adb.missionControl(ws, 'status');
+      assert.equal(stopped.state, 'stopped');
+      assert.match(stopped.stopReason, /лимит циклов/i);
+      adb.close();
+    } finally {
+      try { fs.rmSync(tmpArch, { recursive: true, force: true }); } catch {}
+    }
 
     // Long-running heartbeat (> 20 min) keeps run alive and allows completion
     const [hbRunId] = db.queue(ws, [{ agent: chat, prompt: 'Долгая задача' }]);
@@ -1515,7 +2200,7 @@ async function selftest() {
       v2.close();
       const mig = new Ledger(migV2);
       assert.equal(mig.list(ws).agents[0].platform, 'clickup');
-      assert.equal(mig.capabilities(ws).schema, 3);
+      assert.equal(mig.capabilities(ws).schema, 4);
       mig.close();
     } finally {
       for (const sfx of ['', '-wal', '-shm']) { try { fs.unlinkSync(migV2 + sfx); } catch {} }
@@ -1535,7 +2220,8 @@ async function browserTest() {
   const { chromium } = require(process.env.CUA_PLAYWRIGHT || (fs.existsSync(packaged) ? packaged : 'playwright'));
   const ws = '970001', admin = '9007199254740993120', url = `https://app.clickup.com/${ws}/ai/brain`;
   const oldChatId = '9007199254740993999';
-  const db = new Ledger(), server = await bind(serverFor(db, pairing(), ws));
+  const tmpArch = path.join(os.tmpdir(), `cua-bt-arch-${randomUUID()}`);
+  const db = new Ledger(':memory:', Date.now, { archiveDir: tmpArch }), server = await bind(serverFor(db, pairing(), ws));
   db.seedRoles(ws);
   db.addMemory(ws, { scope: 'workspace', kind: 'preference', content: 'Краткий ответ', pinned: true });
   let ctx, sw, idx = 0, mode = 'normal', peak = 0; const clicks = [];
@@ -1576,9 +2262,21 @@ async function browserTest() {
         if(!location.search)history.replaceState(null,'','?conversationId=${cid}');
         window.fixtureReceipt(pick.innerText,q);const user=document.createElement('article');
         user.innerHTML='<header>Me '+mark(mid)+'</header><p></p>';user.querySelector('p').textContent=q;box.append(user);send.innerText='Stop generating response';
-        const reply=document.createElement('article');reply.innerHTML='<header>GPT-6.3 Astra '+mark(mid+1)+'</header><p>streaming</p><div><button>Mark as a good response</button><button>Mark as a bad response</button><button>Copy</button><button>Retry</button></div><button>Follow-up chip</button>';box.append(reply);
+        const reply=document.createElement('article');
+        const reasonHtml=kind==='reasoning'?'<details><summary><button type="button" aria-expanded="false">Finished in 3 steps</button></summary><div data-testid="thinking-content">Проверил вход, посчитал, сверил результат REASON-OK-88</div></details>':'';
+        reply.innerHTML='<header>GPT-6.3 Astra '+mark(mid+1)+'</header>'+reasonHtml+'<p>streaming</p><div><button>Mark as a good response</button><button>Mark as a bad response</button><button>Copy</button><button>Retry</button></div><button>Follow-up chip</button>';
+        box.append(reply);
         field.setAttribute('aria-disabled','true');
-        setTimeout(()=>{reply.querySelector('p').innerText='Ответ '+window.n+': '+q;send.innerText='Send';field.removeAttribute('aria-disabled');},q.includes('Долго')?8500:650);
+        setTimeout(()=>{
+          reply.querySelector('p').innerText='Ответ '+window.n+': '+q;
+          send.innerText='Send';
+          field.removeAttribute('aria-disabled');
+          if(kind==='reasoning'){
+            const r2=document.createElement('article');
+            r2.innerHTML='<header>GPT-6.3 Astra '+mark(mid+101)+'</header><p>Дополнительное сообщение после задачи</p><div><button>Copy</button><button>Retry</button></div>';
+            box.append(r2);
+          }
+        },q.includes('Долго')?8500:650);
       };</script>`;
   }
   try {
@@ -1696,13 +2394,40 @@ async function browserTest() {
       const recRep = db.report(ws, recRun, true);
       assert.equal(recRep.status, 'completed', recRep.error || 'reconnect failed');
       assert.equal(recRep.conversationId, a.conversationId);
-      console.log('PASS: persistent ON + automatic bridge reconnect; mock documents only');
+      console.log('PASS: persistent ON + automatic bridge reconnect');
+
+      // 8. Reasoning extraction + multi-message post-task capture + permanent disk archive
+      mode = 'reasoning';
+      const rr = await ask({ name: 'Рассуждающий', prompt: 'Подумай подробно' });
+      assert.equal(rr.status, 'completed', rr.error || 'reasoning failed');
+      assert.match(rr.reasoning || '', /REASON-OK-88/, `missing reasoning: ${rr.reasoning}`);
+      assert.match(rr.answer || '', /Дополнительное сообщение/, `missing second post-task message: ${rr.answer}`);
+      assert(rr.messagesAfterCount >= 2, `expected >=2 post-task messages, got ${rr.messagesAfterCount}`);
+      assert(fs.existsSync(path.join(tmpArch, ws, 'INDEX.md')), 'missing archive INDEX.md');
+      console.log('PASS: reasoning trace + multi-message post-task capture + permanent disk archive');
+
+      // 9. Overnight mission auto-wake into idle main chat
+      await p.goto(url + '?conversationId=' + admin, { timeout: 7000 });
+      await sleep(500);
+      const wakeClicksBefore = clicks.length;
+      const mis = db.missionStart(ws, { goal: 'Автопрогон проверки', maxHours: 1, maxTurns: 5, checkIntervalSec: 15, admin });
+      db.notifyParent(ws, { kind: 'milestone', message: 'Готов первый этап' });
+      await until(() => db.missionControl(ws, 'status').turnsUsed >= 1, 'mission auto-wake', 15000);
+      assert(clicks.length > wakeClicksBefore, 'wake prompt must be sent to idle main chat');
+      assert.match(clicks[clicks.length - 1].prompt, /\[WAKEUP миссии/);
+      db.missionControl(ws, 'complete', 'Тест завершён');
+      console.log('PASS: overnight mission auto-wake + stopper lifecycle; mock documents only');
     } finally {
       await new Promise(resolve => server2.close(resolve));
     }
   } catch (e) {
     console.error(JSON.stringify(db.list(ws).agents.map(a => [a.name, a.status, a.error]))); throw e;
-  } finally { await ctx?.close(); if (server.listening) await new Promise(resolve => server.close(resolve)); db.close(); }
+  } finally {
+    await ctx?.close();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    db.close();
+    try { fs.rmSync(tmpArch, { recursive: true, force: true }); } catch {}
+  }
 }
 
 module.exports = { Ledger, serverFor, bind, guide };

@@ -6,7 +6,7 @@ importScripts('pair.js');
 const session = chrome.storage.session;
 const trusted = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(() => chrome.storage.local, () => session);
 const PROTO = 3;
-const EXT_VER = '0.4.0';
+const EXT_VER = '0.5.0';
 const ALARM_NAME = 'cua:sw_poll';
 const defaultTitle = 'ClickUp Agents · включить/отключить фоновый приём';
 chrome.action.setTitle({ title: defaultTitle }).catch(() => { });
@@ -108,12 +108,34 @@ async function ensureAlarm() {
   try { await chrome.alarms?.create(ALARM_NAME, { periodInMinutes: 0.5 }); } catch { /* ignore */ }
 }
 
+async function ensureOffscreen() {
+  try {
+    if (!chrome.offscreen?.createDocument) return;
+    if (chrome.runtime.getContexts) {
+      const existing = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+      if (existing.length > 0) return;
+    }
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['WORKERS'],
+      justification: 'Maintain uninterrupted background polling and multi-hour subagent heartbeats.',
+    });
+  } catch { /* already exists or unavailable in headless test */ }
+}
+
+async function closeOffscreen() {
+  try {
+    if (chrome.offscreen?.closeDocument) await chrome.offscreen.closeDocument();
+  } catch { /* ignore */ }
+}
+
 async function disableController() {
   clearSwTimer();
   const prev = await getController();
   await removeLocal('controller');
   await session.remove('bridge_status');
   try { await chrome.alarms?.clear(ALARM_NAME); } catch { /* ignore */ }
+  await closeOffscreen();
   await setGlobalBadge('', '#3860D9', defaultTitle);
   if (prev?.adminTabId != null) wake(prev.adminTabId);
   const tabs = await chrome.tabs.query({ url: 'https://app.clickup.com/*' }).catch(() => []);
@@ -150,6 +172,7 @@ async function toggle(tab) {
   };
   await saveController(nextCtrl);
   await ensureAlarm();
+  await ensureOffscreen();
   await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · workspace ${loc.ws} (фоновый приём). Нажмите, чтобы отключить.`);
   wake(tab.id);
   scheduleSwPoll(80);
@@ -199,6 +222,24 @@ async function sweepJobs() {
       if (!retried && j.again <= now) { await flush({ ...j, key: k }); retried = true; }
       continue;
     }
+    if (j.phase === 'running' && j.tab != null && now - (j.lastBeatAt || 0) >= 45000) {
+      const t = await chrome.tabs.get(j.tab).catch(() => null);
+      const loc = t ? locationOf(t.pendingUrl || t.url) : null;
+      if (t && matches(loc, j.workspace, j.conversationId)) {
+        try {
+          const ack = await post('heartbeat', { ...base(j), generating: true });
+          if (ack.active) {
+            await putSession(k, { ...j, until: now + 1200000, lastBeatAt: now });
+            continue;
+          }
+        } catch (e) {
+          if (e.temporary) {
+            await putSession(k, { ...j, until: now + 1200000, lastBeatAt: now });
+            continue;
+          }
+        }
+      }
+    }
     if (j.until <= now) await fail(j, 'Истекло время работы вкладки. Проверьте чат.');
   }
 }
@@ -226,7 +267,41 @@ async function createChildTab(ctrl, url) {
   return chrome.tabs.create(opts);
 }
 
+async function dispatchWake(ctrl, job) {
+  try {
+    ensure(job.workspace === ctrl.ws && valid(job.conversationId), 'Неверный адрес пробуждения миссии');
+    const peers = await related(job.workspace, job.conversationId);
+    let target = peers[0] || null;
+    if (!target) {
+      const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
+      target = await createChildTab(ctrl, url);
+      await new Promise(resolve => setTimeout(resolve, 1800));
+    }
+    const resp = await chrome.tabs.sendMessage(target.id, {
+      type: 'cua:wake_send',
+      workspace: job.workspace,
+      conversationId: job.conversationId,
+      prompt: job.prompt,
+      missionId: job.missionId,
+    }, { frameId: 0 }).catch(() => null);
+    await post('wake-ack', {
+      workspace: job.workspace,
+      missionId: job.missionId,
+      ok: !!resp?.sent,
+      skipped: !resp?.sent,
+    }).catch(() => { });
+  } catch {
+    await post('wake-ack', {
+      workspace: job.workspace,
+      missionId: job.missionId,
+      ok: false,
+      skipped: true,
+    }).catch(() => { });
+  }
+}
+
 async function dispatch(ctrl, job) {
+  if (job.kind === 'wake') return dispatchWake(ctrl, job);
   try {
     const isSync = job.kind === 'sync';
     ensure(job.workspace === ctrl.ws, 'Workspace задания не совпадает с активным контроллером');
@@ -356,21 +431,28 @@ async function stage(m, j) {
   try {
     const tab = await chrome.tabs.get(j.tab), loc = locationOf(tab.pendingUrl || tab.url);
     if (m.type === 'cua:heartbeat') {
-      if (j.phase !== 'running') return { ok: true, active: false };
+      if (j.phase !== 'running') return { ok: true, active: false, steers: [] };
       ensure(same(m, j), 'Другая модель или effort');
       try {
         const ack = await post('heartbeat', { ...base(j), generating: !!m.generating });
-        if (ack.active === false) return { ok: true, active: false };
-        await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000 });
-        return { ok: true, active: true, deadline: ack.deadline };
+        if (ack.active === false) return { ok: true, active: false, steers: ack.steers || [] };
+        await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000, lastBeatAt: Date.now() });
+        return { ok: true, active: true, deadline: ack.deadline, steers: ack.steers || [] };
       } catch (netErr) {
         if (netErr.temporary) {
-          // Keep tab alive during temporary bridge blip.
-          await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000 });
-          return { ok: true, active: true, pending: true };
+          await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000, lastBeatAt: Date.now() });
+          return { ok: true, active: true, pending: true, steers: [] };
         }
-        return { ok: false, active: false, error: cleanError(netErr) };
+        return { ok: false, active: false, error: cleanError(netErr), steers: [] };
       }
+    }
+    if (m.type === 'cua:poll_steer') {
+      if (j.phase !== 'running') return { ok: true, steers: [] };
+      try { return await post('steers', { ...base(j) }); } catch { return { ok: true, steers: [] }; }
+    }
+    if (m.type === 'cua:steer_ack') {
+      try { return await post('steer-ack', { ...base(j), steerId: m.steerId, ok: !!m.ok, error: m.error || null }); }
+      catch { return { ok: false }; }
     }
     ensure(j.until > Date.now(), 'Задание устарело');
     if (m.type === 'cua:synced') {
@@ -403,11 +485,26 @@ async function stage(m, j) {
     }
     ensure(m.type === 'cua:done' && j.phase === 'running' && m.userMessageId === j.userMessageId && valid(m.answerMessageId), 'Ответ не относится к выданному поручению');
     ensure(typeof m.answer === 'string' && m.answer.trim() && m.answer.length <= 500000, 'Ответ пуст или длиннее 500 000 символов. Откройте чат.');
-    return finish(j, 'done', { conversationId: j.conversationId, userMessageId: j.userMessageId, answerMessageId: m.answerMessageId, answer: m.answer });
+    return finish(j, 'done', {
+      conversationId: j.conversationId,
+      userMessageId: j.userMessageId,
+      answerMessageId: m.answerMessageId,
+      answer: m.answer,
+      reasoning: typeof m.reasoning === 'string' ? m.reasoning.slice(0, 500000) : null,
+      messagesAfter: Array.isArray(m.messagesAfter) ? m.messagesAfter.slice(0, 100) : [],
+    });
   } catch (e) { await fail(j, e); return { ok: false, error: cleanError(e) }; }
 }
 
 async function handle(m, s) {
+  if (m?.type === 'cua:keepalive' && s.id === chrome.runtime.id) {
+    const ctrl = await getController();
+    if (ctrl?.enabled) {
+      const bs = await getSession('bridge_status');
+      if (!bs?.lastPollAt || Date.now() - bs.lastPollAt > 2500) scheduleSwPoll(40);
+    }
+    return { ok: true };
+  }
   if (s.id !== chrome.runtime.id || s.frameId !== 0 || !s.tab || !m?.type?.startsWith('cua:')) return null;
   if (s.origin && s.origin !== 'https://app.clickup.com') return null;
   const tab = s.tab.id;
@@ -437,6 +534,11 @@ async function handle(m, s) {
   if (m.type === 'cua:transcript') {
     ensure(/^a_[a-f0-9-]{36}$/.test(m.agentId), 'Неверный ID агента');
     return post('transcript', { workspace: ctrl.ws, admin: ctrl.adminChat || null, agentId: m.agentId, offset: m.offset || 0 });
+  }
+  if (m.type === 'cua:mission_stop') {
+    const r = await post('mission-stop', { workspace: ctrl.ws, reason: m.reason || 'Остановлено из панели расширения' });
+    await cache(ctrl.ws, r.roster);
+    return r;
   }
   if (m.type === 'cua:sync') {
     ensure(/^a_[a-f0-9-]{36}$/.test(m.agentId) || valid(m.chat), 'Неверный ID агента или чата');
@@ -505,6 +607,7 @@ async function boot() {
   const ctrl = await getController();
   if (!ctrl?.enabled) return;
   await ensureAlarm();
+  await ensureOffscreen();
   await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · workspace ${ctrl.ws} (фоновый приём)`);
   scheduleSwPoll(150);
 }

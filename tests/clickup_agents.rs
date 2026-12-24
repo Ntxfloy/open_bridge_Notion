@@ -29,11 +29,12 @@ fn write_cfg(dir: &Path) -> std::path::PathBuf {
     p
 }
 
-fn run_stdio(cfg: &Path, db_path: &Path, script: &Path, reqs: &[V]) -> Vec<V> {
+fn run_stdio(cfg: &Path, db_path: &Path, archive_dir: &Path, script: &Path, reqs: &[V]) -> Vec<V> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_OpenNotionBridge-Rust"))
         .args(["--stdio", "--config"])
         .arg(cfg)
         .env("CUA_DB", db_path)
+        .env("CUA_ARCHIVE_DIR", archive_dir)
         .env("CLICKUP_AGENTS_SCRIPT", script)
         .env("CUA_NO_BRIDGE_AUTOSTART", "1")
         .stdin(Stdio::piped())
@@ -74,6 +75,8 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_cfg(dir.path());
     let db = dir.path().join("test_cua.sqlite");
+    let arch = dir.path().join("archive");
+    std::fs::create_dir_all(&arch).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("ClickUpAgents")
         .join("agent.cjs");
@@ -152,7 +155,7 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
         ),
     ];
 
-    let replies = run_stdio(&cfg, &db, &script, &reqs);
+    let replies = run_stdio(&cfg, &db, &arch, &script, &reqs);
     assert_eq!(replies.len(), reqs.len());
 
     let instr = replies[0]["result"]["instructions"].as_str().unwrap();
@@ -161,10 +164,15 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
         "missing clickup_* instructions"
     );
     assert!(instr.contains("clickup_agent_capabilities"));
+    assert!(instr.contains("clickup_sleep_wait"));
 
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
     for expected in [
         "clickup_agent_capabilities",
+        "clickup_sleep_wait",
+        "clickup_notify_parent",
+        "clickup_steer_agent",
+        "clickup_mission",
         "clickup_list_agents",
         "clickup_spawn_agent",
         "clickup_send_agent",
@@ -216,7 +224,7 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
     assert_eq!(caps["platform"], "clickup");
     assert_eq!(caps["workspace"], ws);
     assert_eq!(caps["maxSlots"], 5);
-    assert_eq!(caps["schema"], 3);
+    assert_eq!(caps["schema"], 4);
 
     let list = payload(&replies[15]);
     assert_eq!(list["platform"], "clickup");
@@ -271,8 +279,48 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
             "clickup_send_agent",
             json!({"workspace":ws,"agent":"https://app.clickup.com/999999999/ai/brain?conversationId=7022033020497764275","prompt":"mismatch"}),
         ),
+        call(
+            28,
+            "clickup_manage_agent",
+            json!({"action":"set_config","workspace":ws,"max_slots":0}),
+        ),
+        call(
+            29,
+            "clickup_notify_parent",
+            json!({"workspace":ws,"agent":"Исследователь-1","kind":"ping","priority":"high","message":"PING-CHECK-99"}),
+        ),
+        call(
+            30,
+            "clickup_sleep_wait",
+            json!({"workspace":ws,"timeout_sec":2}),
+        ),
+        call(
+            31,
+            "clickup_steer_agent",
+            json!({"workspace":ws,"agent":"Исследователь-1","message":"Добавь ещё проверку границ"}),
+        ),
+        call(
+            32,
+            "clickup_mission",
+            json!({"action":"start","workspace":ws,"goal":"Ночной прогон","max_hours":4,"max_turns":10,"check_interval_sec":30}),
+        ),
+        call(
+            33,
+            "clickup_mission",
+            json!({"action":"tick","workspace":ws}),
+        ),
+        call(
+            34,
+            "clickup_mission",
+            json!({"action":"complete","workspace":ws,"note":"Готово"}),
+        ),
+        call(
+            35,
+            "clickup_manage_agent",
+            json!({"action":"sync_archive","workspace":ws}),
+        ),
     ];
-    let replies2 = run_stdio(&cfg, &db, &script, &reqs2);
+    let replies2 = run_stdio(&cfg, &db, &arch, &script, &reqs2);
     let cloned = payload(&replies2[0]);
     assert_eq!(cloned["cloned"], true);
     assert_eq!(cloned["platform"], "clickup");
@@ -290,5 +338,130 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
             .as_str()
             .unwrap()
             .contains("workspace mismatch")
+    );
+    assert_eq!(payload(&replies2[8])["unlimitedSlots"], true);
+    assert_eq!(payload(&replies2[9])["kind"], "ping");
+    let sleep_res = payload(&replies2[10]);
+    assert_eq!(sleep_res["woke_by"], "ping");
+    assert!(
+        sleep_res["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"] == "PING-CHECK-99")
+    );
+    assert_eq!(payload(&replies2[11])["state"], "pending");
+    assert_eq!(payload(&replies2[12])["state"], "active");
+    assert_eq!(payload(&replies2[13])["turnsUsed"], 1);
+    assert_eq!(payload(&replies2[14])["state"], "completed");
+    let arch_res = payload(&replies2[15]);
+    assert_eq!(arch_res["ok"], true);
+    assert!(arch.join(ws).join("INDEX.md").is_file());
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn http_post_mcp(port: u16, token: &str, body: &V) -> V {
+    use std::io::Read;
+    let payload = serde_json::to_vec(body).unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(&payload).unwrap();
+    stream.flush().unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let (_, body_txt) = resp.split_once("\r\n\r\n").expect("valid HTTP response");
+    serde_json::from_str(body_txt.trim()).expect("valid JSON-RPC HTTP response")
+}
+
+#[test]
+fn concurrent_http_sleep_wait_wakes_on_ping_without_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let dash_port = free_port();
+    let mcp_port = free_port();
+    let token = "nb_test_concurrent_clickup_token_0123456789abcdef";
+    let cfg = dir.path().join("cfg.json");
+    std::fs::write(
+        &cfg,
+        serde_json::to_vec(&json!({
+            "dashboard_port": dash_port,
+            "mcp_port": mcp_port,
+            "token": token,
+            "mode": "agent",
+            "workspaces": { "proj": ws_dir.to_string_lossy() },
+            "default_workspace": "proj",
+            "tunnel_mode": "none",
+            "disabled_tools": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let db = dir.path().join("concurrent.sqlite");
+    let arch = dir.path().join("arch");
+    std::fs::create_dir_all(&arch).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("ClickUpAgents")
+        .join("agent.cjs");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_OpenNotionBridge-Rust"))
+        .args(["--serve", "--config"])
+        .arg(&cfg)
+        .env("CUA_DB", &db)
+        .env("CUA_ARCHIVE_DIR", &arch)
+        .env("CLICKUP_AGENTS_SCRIPT", &script)
+        .env("CUA_NO_BRIDGE_AUTOSTART", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn --serve");
+    let start = std::time::Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", mcp_port)).is_err() {
+        assert!(start.elapsed().as_secs() < 5, "server failed to bind");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let ws = "1500560000010452";
+    let sleeper = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let rep = http_post_mcp(
+            mcp_port,
+            token,
+            &call(
+                1,
+                "clickup_sleep_wait",
+                json!({"workspace":ws,"timeout_sec":12}),
+            ),
+        );
+        (t0.elapsed(), rep)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    let ping = http_post_mcp(
+        mcp_port,
+        token,
+        &call(
+            2,
+            "clickup_notify_parent",
+            json!({"workspace":ws,"kind":"milestone","priority":"high","message":"WAKE-NOW-777"}),
+        ),
+    );
+    let _ = payload(&ping);
+    let (elapsed, sleep_rep) = sleeper.join().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let sleep_data = payload(&sleep_rep);
+    assert_eq!(sleep_data["woke_by"], "ping", "sleep reply: {sleep_data}");
+    assert!(
+        elapsed.as_secs_f32() < 8.0,
+        "sleep_wait took too long ({elapsed:?}), likely blocked!"
     );
 }

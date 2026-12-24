@@ -371,8 +371,19 @@ fn is_active_status(st: &str) -> bool {
     matches!(st, "queued" | "claimed" | "armed" | "running")
 }
 
-fn wait_for_run(script: &Path, ws: &str, target: &str, timeout_sec: u64) -> Result<V> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(1, 180));
+pub type ProgressCb<'a> = dyn Fn(u64, u64, &str) + Sync + Send + 'a;
+
+fn wait_for_run(
+    script: &Path,
+    ws: &str,
+    target: &str,
+    timeout_sec: u64,
+    progress_cb: Option<&ProgressCb<'_>>,
+) -> Result<V> {
+    let total = timeout_sec.clamp(1, 600);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(total);
+    let mut last_progress = Instant::now();
     loop {
         let st = run_agent_cli(
             script,
@@ -417,7 +428,71 @@ fn wait_for_run(script: &Path, ws: &str, target: &str, timeout_sec: u64) -> Resu
             }
             return Ok(out);
         }
+        if let Some(cb) = progress_cb
+            && last_progress.elapsed() >= Duration::from_secs(10)
+        {
+            last_progress = Instant::now();
+            cb(
+                started.elapsed().as_secs(),
+                total,
+                &format!("waiting for {target} ({state})"),
+            );
+        }
         thread::sleep(Duration::from_millis(600));
+    }
+}
+
+fn sleep_wait_inbox(
+    script: &Path,
+    ws: &str,
+    timeout_sec: u64,
+    watch: Vec<String>,
+    peek: bool,
+    progress_cb: Option<&ProgressCb<'_>>,
+) -> Result<V> {
+    let total = timeout_sec.clamp(1, 600);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(total);
+    let mut last_progress = Instant::now();
+    let spec = json!({ "watch": watch, "ack": !peek });
+    loop {
+        let mut res = run_agent_cli(
+            script,
+            &[ws.to_owned(), "inbox".to_owned(), "-".to_owned()],
+            Some(&spec),
+            DEFAULT_CLI_TIMEOUT,
+            true,
+        )?;
+        let woke = res.get("woke").and_then(V::as_bool).unwrap_or(false);
+        if woke {
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("woke_by".into(), json!("ping"));
+                obj.insert("slept_sec".into(), json!(started.elapsed().as_secs()));
+            }
+            return Ok(res);
+        }
+        if Instant::now() >= deadline {
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("woke_by".into(), json!("timeout"));
+                obj.insert("slept_sec".into(), json!(started.elapsed().as_secs()));
+            }
+            return Ok(res);
+        }
+        if let Some(cb) = progress_cb
+            && last_progress.elapsed() >= Duration::from_secs(10)
+        {
+            last_progress = Instant::now();
+            let active_n = res
+                .get("activeRuns")
+                .and_then(V::as_array)
+                .map_or(0, Vec::len);
+            cb(
+                started.elapsed().as_secs(),
+                total,
+                &format!("sleeping for subagent pings ({active_n} active)"),
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -465,10 +540,111 @@ fn build_role_spec(a: &V, require_name_instr: bool) -> Result<V> {
 }
 
 pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
-    let script = resolve_script(&app.cfg)?;
-    let ws = resolve_workspace(&app.cfg, a, &script)?;
+    handle_with_cfg(&app.cfg, name, a, None)
+}
+
+pub fn handle_with_cfg(
+    cfg: &V,
+    name: &str,
+    a: &V,
+    progress_cb: Option<&ProgressCb<'_>>,
+) -> Result<V> {
+    let script = resolve_script(cfg)?;
+    let ws = resolve_workspace(cfg, a, &script)?;
     match name {
         "clickup_agent_capabilities" => fetch_capabilities(&script, &ws),
+        "clickup_sleep_wait" => {
+            let timeout_sec = num(a, "timeout_sec", 50, 600)?.max(1) as u64;
+            let peek = a.get("peek").and_then(V::as_bool).unwrap_or(false);
+            let watch: Vec<String> = a
+                .get("watch")
+                .and_then(V::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(V::as_str)
+                        .map(|x| x.trim().to_owned())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            sleep_wait_inbox(&script, &ws, timeout_sec, watch, peek, progress_cb)
+        }
+        "clickup_notify_parent" => {
+            let message = req(a, "message")?;
+            let mut spec = Map::new();
+            spec.insert("message".into(), json!(message));
+            if let Some(ag) = non_empty_str(a, "agent") {
+                spec.insert("agent".into(), json!(ag));
+            }
+            if let Some(k) = non_empty_str(a, "kind") {
+                spec.insert("kind".into(), json!(k));
+            }
+            if let Some(pr) = non_empty_str(a, "priority") {
+                spec.insert("priority".into(), json!(pr));
+            }
+            run_agent_cli(
+                &script,
+                &[ws, "notify".to_owned(), "-".to_owned()],
+                Some(&V::Object(spec)),
+                DEFAULT_CLI_TIMEOUT,
+                true,
+            )
+        }
+        "clickup_steer_agent" => {
+            let target = req(a, "agent")?;
+            let message = req(a, "message")?;
+            let spec = json!({ "agent": target, "message": message });
+            run_agent_cli(
+                &script,
+                &[ws, "steer".to_owned(), "-".to_owned()],
+                Some(&spec),
+                DEFAULT_CLI_TIMEOUT,
+                true,
+            )
+        }
+        "clickup_mission" => {
+            let action = req(a, "action")?;
+            match action {
+                "start" => {
+                    let goal = req(a, "goal")?;
+                    let mut spec = Map::new();
+                    spec.insert("goal".into(), json!(goal));
+                    if a.get("max_hours").is_some() {
+                        spec.insert("maxHours".into(), json!(num(a, "max_hours", 8, 168)?));
+                    }
+                    if a.get("max_turns").is_some() {
+                        spec.insert("maxTurns".into(), json!(num(a, "max_turns", 60, 2000)?));
+                    }
+                    if a.get("check_interval_sec").is_some() {
+                        spec.insert(
+                            "checkIntervalSec".into(),
+                            json!(num(a, "check_interval_sec", 120, 3600)?),
+                        );
+                    }
+                    if let Some(aw) = a.get("auto_wake_main").and_then(V::as_bool) {
+                        spec.insert("autoWakeMain".into(), json!(aw));
+                    }
+                    if let Some(adm) = non_empty_str(a, "admin") {
+                        spec.insert("admin".into(), json!(adm));
+                    }
+                    run_agent_cli(
+                        &script,
+                        &[ws, "mission".to_owned(), "start".to_owned(), "-".to_owned()],
+                        Some(&V::Object(spec)),
+                        DEFAULT_CLI_TIMEOUT,
+                        true,
+                    )
+                }
+                "status" | "tick" | "complete" | "stop" | "pause" | "resume" => {
+                    let mut args = vec![ws, "mission".to_owned(), action.to_owned()];
+                    if let Some(note) = non_empty_str(a, "note") {
+                        args.push(note.to_owned());
+                    }
+                    run_agent_cli(&script, &args, None, DEFAULT_CLI_TIMEOUT, true)
+                }
+                _ => bail!("unknown clickup_mission action: {action}"),
+            }
+        }
         "clickup_list_agents" => {
             let mut args = vec![ws, "list".to_owned()];
             let q = s(a, "query", "");
@@ -511,7 +687,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
                 .cloned()
                 .unwrap_or(enq);
             if wait && let Some(run_id) = run.get("runId").and_then(V::as_str) {
-                return wait_for_run(&script, &ws, run_id, timeout_sec);
+                return wait_for_run(&script, &ws, run_id, timeout_sec, progress_cb);
             }
             Ok(json!({
                 "platform": "clickup",
@@ -526,7 +702,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
             let prompt = req(a, "prompt")?;
             let wait = a.get("wait").and_then(V::as_bool).unwrap_or(false);
             let force = a.get("force").and_then(V::as_bool).unwrap_or(false);
-            let timeout_sec = num(a, "timeout_sec", 90, 180)?.max(1) as u64;
+            let timeout_sec = num(a, "timeout_sec", 55, 600)?.max(1) as u64;
             let started = ensure_bridge(&script)?;
             check_extension_ready(&script, &ws, started, force)?;
             let mut item = Map::new();
@@ -551,7 +727,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
                 .cloned()
                 .unwrap_or(enq);
             if wait && let Some(run_id) = run.get("runId").and_then(V::as_str) {
-                return wait_for_run(&script, &ws, run_id, timeout_sec);
+                return wait_for_run(&script, &ws, run_id, timeout_sec, progress_cb);
             }
             Ok(json!({
                 "platform": "clickup",
@@ -565,7 +741,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
             let target = req(a, "agent")?;
             let wait = a.get("wait").and_then(V::as_bool).unwrap_or(false);
             let force = a.get("force").and_then(V::as_bool).unwrap_or(false);
-            let timeout_sec = num(a, "timeout_sec", 90, 180)?.max(1) as u64;
+            let timeout_sec = num(a, "timeout_sec", 55, 600)?.max(1) as u64;
             let has_prompt = non_empty_str(a, "prompt").is_some();
             let started = if has_prompt {
                 let s_flag = ensure_bridge(&script)?;
@@ -602,7 +778,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
                     .and_then(|r| r.get("runId"))
                     .and_then(V::as_str)
             {
-                return wait_for_run(&script, &ws, run_id, timeout_sec);
+                return wait_for_run(&script, &ws, run_id, timeout_sec, progress_cb);
             }
             Ok(json!({
                 "platform": "clickup",
@@ -616,8 +792,8 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
         }
         "clickup_wait_agent" => {
             let target = req(a, "target")?;
-            let timeout_sec = num(a, "timeout_sec", 60, 180)?.max(1) as u64;
-            wait_for_run(&script, &ws, target, timeout_sec)
+            let timeout_sec = num(a, "timeout_sec", 55, 600)?.max(1) as u64;
+            wait_for_run(&script, &ws, target, timeout_sec, progress_cb)
         }
         "clickup_get_agent_result" => {
             let target = req(a, "target")?;
@@ -672,7 +848,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
             }
             let enq = run_agent_cli(&script, &args, None, DEFAULT_CLI_TIMEOUT, true)?;
             if wait && let Some(run_id) = enq.get("runId").and_then(V::as_str) {
-                return wait_for_run(&script, &ws, run_id, timeout_sec);
+                return wait_for_run(&script, &ws, run_id, timeout_sec, progress_cb);
             }
             Ok(json!({
                 "platform": "clickup",
@@ -828,7 +1004,7 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
                 "set_config" => {
                     let mut spec = Map::new();
                     if a.get("max_slots").is_some() {
-                        let slots = num(a, "max_slots", 3, 8)?.max(1);
+                        let slots = num(a, "max_slots", 0, 1000)?;
                         spec.insert("maxSlots".into(), json!(slots));
                     }
                     run_agent_cli(
@@ -838,6 +1014,13 @@ pub fn handle(app: &App, name: &str, a: &V) -> Result<V> {
                         DEFAULT_CLI_TIMEOUT,
                         true,
                     )
+                }
+                "sync_archive" => {
+                    let mut args = vec![ws, "archive".to_owned()];
+                    if let Some(t) = non_empty_str(a, "target") {
+                        args.push(t.to_owned());
+                    }
+                    run_agent_cli(&script, &args, None, DEFAULT_CLI_TIMEOUT, true)
                 }
                 "link" => {
                     let chat = req(a, "chat")?;
