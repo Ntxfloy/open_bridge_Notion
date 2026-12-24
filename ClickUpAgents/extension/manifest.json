@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ClickUp Agents — Ноут",
+  "version": "0.4.0",
+  "permissions": [
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://app.clickup.com/*"
+  ],
+  "action": {
+    "default_title": "ClickUp Agents · включить/отключить фоновый приём"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://app.clickup.com/*"
+      ],
+      "js": [
+        "brain.js"
+      ]
+    }
+  ]
+}

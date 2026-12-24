@@ -34,3 +34,5 @@ dist/
 bridge-rust.json
 .bridge-rust-state/
 !windows-x64/OpenNotionBridge-Rust.exe
+ClickUpAgents/extension/pair.js
+/target_staging/

@@ -1,0 +1,517 @@
+'use strict';
+importScripts('pair.js');
+// The page never receives the pairing key, lease, or generic access to the loopback server.
+// v0.4.0: Queue polling and lifecycle live in the Service Worker so switching, minimizing,
+// or closing the main ClickUp Brain tab never stops subagent dispatch or loses jobs.
+const session = chrome.storage.session;
+const trusted = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(() => chrome.storage.local, () => session);
+const PROTO = 3;
+const EXT_VER = '0.4.0';
+const ALARM_NAME = 'cua:sw_poll';
+const defaultTitle = 'ClickUp Agents · включить/отключить фоновый приём';
+chrome.action.setTitle({ title: defaultTitle }).catch(() => { });
+
+const getSession = async key => (await session.get(key))[key];
+const putSession = (key, value) => session.set({ [key]: value });
+const getLocal = async key => (await (await trusted).get(key))[key];
+const putLocal = async (key, value) => { try { await (await trusted).set({ [key]: value }); } catch { /* best-effort */ } };
+const removeLocal = async key => { try { await (await trusted).remove(key); } catch { /* best-effort */ } };
+
+const jobKey = tab => 'job:' + tab;
+const failKey = id => 'fail:' + id;
+const ownKey = tab => 'child:' + tab;
+const cacheKey = ws => 'list:' + ws;
+const wsCfgKey = ws => 'ws_cfg:' + ws;
+
+const valid = s => typeof s === 'string' && /^[1-9]\d{0,31}$/.test(s);
+const same = (a, b) => !!a && !!b && a.model.toLowerCase() === b.model.toLowerCase() && a.effort === b.effort;
+function locationOf(url) {
+  try {
+    const u = new URL(url), m = u.pathname.match(/^\/(\d+)\/ai\/brain\/?$/), ids = u.searchParams.getAll('conversationId');
+    if (u.origin !== 'https://app.clickup.com' || !m || !valid(m[1]) || ids.length > 1 || (ids.length && !valid(ids[0]))) return null;
+    return { ws: m[1], chat: ids[0] || null };
+  } catch { return null; }
+}
+const matches = (loc, ws, chat) => loc?.ws === ws && loc.chat === chat;
+
+// Serialize short mutations across tabs and SW ticks. No call waits for a page to generate an answer.
+let tail = Promise.resolve();
+function serial(fn) { const p = tail.then(fn, fn); tail = p.catch(() => { }); return p; }
+function ensure(ok, message) { if (!ok) throw new Error(message); }
+
+async function post(op, data) {
+  let r;
+  try {
+    r = await fetch('http://127.0.0.1:38761/' + op, {
+      method: 'POST', cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(6000),
+      headers: { Authorization: 'Bearer ' + PAIR, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ v: PROTO, ...data }),
+    });
+  } catch { throw Object.assign(new Error('Нет соединения с локальным мостом'), { temporary: true }); }
+  let body;
+  try { body = await r.json(); } catch { throw Object.assign(new Error('Неверный ответ локального моста'), { temporary: true }); }
+  if (!r.ok || !body.ok) throw Object.assign(new Error(body.error || 'Запрос не принят мостом'), { temporary: r.status >= 500 });
+  return body;
+}
+
+async function cached(ws) { const k = cacheKey(ws); return (await getLocal(k)) || null; }
+async function cache(ws, roster) {
+  if (!roster || roster.workspace !== ws || !Array.isArray(roster.agents)) return;
+  await putLocal(cacheKey(ws), roster);
+}
+
+async function getController() { return (await getLocal('controller')) || null; }
+async function saveController(ctrl) { await putLocal('controller', ctrl); return ctrl; }
+async function getSavedCfg(ws) {
+  const row = await getLocal(wsCfgKey(ws));
+  return row?.model && row?.effort ? { model: row.model, effort: row.effort } : null;
+}
+async function saveCfg(ws, cfg) {
+  if (!ws || !cfg?.model || !cfg?.effort) return null;
+  const clean = { model: String(cfg.model), effort: String(cfg.effort), updatedAt: Date.now() };
+  await putLocal(wsCfgKey(ws), clean);
+  const ctrl = await getController();
+  if (ctrl?.enabled && ctrl.ws === ws && !same(ctrl.lastConfig, clean)) {
+    await saveController({ ...ctrl, lastConfig: { model: clean.model, effort: clean.effort } });
+  }
+  return { model: clean.model, effort: clean.effort };
+}
+
+async function setGlobalBadge(text, color, tip = defaultTitle) {
+  await Promise.allSettled([
+    chrome.action.setBadgeText({ text }),
+    chrome.action.setTitle({ title: tip }),
+    chrome.action.setBadgeBackgroundColor({ color }),
+  ]);
+}
+
+function wake(tab) { chrome.tabs.sendMessage(tab, { type: 'cua:wake' }, { frameId: 0 }).catch(() => { }); }
+async function probe(tab) {
+  let timeout;
+  try {
+    return await Promise.race([
+      chrome.tabs.sendMessage(tab, { type: 'cua:probe' }, { frameId: 0 }),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(Error('Нет ответа от вкладки')), 2400); }),
+    ]);
+  } finally { clearTimeout(timeout); }
+}
+
+let swTimer = null;
+let swPolling = false;
+function clearSwTimer() { if (swTimer) { clearTimeout(swTimer); swTimer = null; } }
+function scheduleSwPoll(ms) {
+  clearSwTimer();
+  swTimer = setTimeout(() => { serial(() => swPollOnce()).catch(() => { }); }, ms);
+}
+
+async function ensureAlarm() {
+  try { await chrome.alarms?.create(ALARM_NAME, { periodInMinutes: 0.5 }); } catch { /* ignore */ }
+}
+
+async function disableController() {
+  clearSwTimer();
+  const prev = await getController();
+  await removeLocal('controller');
+  await session.remove('bridge_status');
+  try { await chrome.alarms?.clear(ALARM_NAME); } catch { /* ignore */ }
+  await setGlobalBadge('', '#3860D9', defaultTitle);
+  if (prev?.adminTabId != null) wake(prev.adminTabId);
+  const tabs = await chrome.tabs.query({ url: 'https://app.clickup.com/*' }).catch(() => []);
+  for (const t of tabs) wake(t.id);
+}
+
+async function toggle(tab) {
+  const ctrl = await getController();
+  const loc = locationOf(tab.url);
+  // Clicking the toolbar icon while ON for the same workspace (or outside ClickUp) turns it OFF.
+  if (ctrl?.enabled && (!loc || loc.ws === ctrl.ws)) {
+    return disableController();
+  }
+  if (!loc?.ws) {
+    await setGlobalBadge('!', '#B74D17', 'Откройте ClickUp AI Brain и нажмите значок расширения');
+    return;
+  }
+  const roster = await cached(loc.ws);
+  if (await getSession(jobKey(tab.id)) || (loc.chat && roster?.agents?.some(x => x.conversationId === loc.chat))) {
+    await setGlobalBadge('!', '#B74D17', 'Выберите главный чат или обзор Brain, не вкладку агента');
+    return;
+  }
+  const p = await probe(tab.id).catch(() => null);
+  const saved = (p?.config ? await saveCfg(loc.ws, p.config) : null) || await getSavedCfg(loc.ws);
+  const nextCtrl = {
+    enabled: true,
+    platform: 'clickup',
+    ws: loc.ws,
+    adminChat: loc.chat || null,
+    adminTabId: tab.id,
+    lastConfig: saved,
+    enabledAt: Date.now(),
+    session: crypto.randomUUID(),
+  };
+  await saveController(nextCtrl);
+  await ensureAlarm();
+  await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · workspace ${loc.ws} (фоновый приём). Нажмите, чтобы отключить.`);
+  wake(tab.id);
+  scheduleSwPoll(80);
+}
+chrome.action.onClicked.addListener(tab => {
+  serial(() => toggle(tab)).catch(() => setGlobalBadge('!', '#B74D17', 'Проверьте вкладку и обновите страницу'));
+});
+
+const base = j => ({ workspace: j.workspace, admin: j.admin || null, id: j.id, lease: j.lease, model: j.model, effort: j.effort });
+const cleanError = e => String(e?.message || e || 'Нет подтверждения').slice(0, 1200);
+
+// Persist a final acknowledgement before network I/O. Retry only the report, never the click.
+async function flush(j) {
+  const key = j.key || jobKey(j.tab);
+  if (Date.now() > j.discardAt) { await session.remove(key); return { ok: false, error: 'Проверьте статус запуска в реестре' }; }
+  try {
+    const r = await post(j.op, { ...base(j), ...j.payload });
+    await cache(j.workspace, r.roster);
+    await session.remove(key);
+    if (j.createdForSync && j.tab != null) { chrome.tabs.remove(j.tab).catch(() => { }); }
+    return { ok: true, state: r.state };
+  } catch (e) {
+    if (!e.temporary && (j.op === 'done' || j.op === 'synced')) {
+      const failure = { ...j, key, op: 'fail', payload: { error: cleanError(e) } };
+      await putSession(key, failure); return flush(failure);
+    }
+    if (!e.temporary) { await session.remove(key); return { ok: false, error: cleanError(e) }; }
+    await putSession(key, { ...j, key, again: Date.now() + 3500 });
+    return { ok: true, pending: true };
+  }
+}
+
+async function finish(j, op, payload) {
+  const key = j.key || jobKey(j.tab);
+  const item = { ...base(j), key, tab: j.tab, createdForSync: !!j.createdForSync, phase: 'outbox', op, payload, again: 0, discardAt: Date.now() + 1200000 };
+  await putSession(key, item);
+  return flush(item);
+}
+const fail = (j, e) => finish(j, 'fail', { error: cleanError(e) });
+
+async function sweepJobs() {
+  const now = Date.now();
+  let retried = false;
+  for (const [k, j] of Object.entries(await session.get(null))) {
+    if (!k.startsWith('job:') && !k.startsWith('fail:')) continue;
+    if (j.phase === 'outbox') {
+      if (!retried && j.again <= now) { await flush({ ...j, key: k }); retried = true; }
+      continue;
+    }
+    if (j.until <= now) await fail(j, 'Истекло время работы вкладки. Проверьте чат.');
+  }
+}
+
+async function related(ws, chat, except) {
+  const tabs = await chrome.tabs.query({ url: 'https://app.clickup.com/*' });
+  return tabs.filter(t => t.id !== except && matches(locationOf(t.pendingUrl || t.url), ws, chat));
+}
+
+async function pickWindowId(ctrl) {
+  if (ctrl?.adminTabId != null) {
+    const main = await chrome.tabs.get(ctrl.adminTabId).catch(() => null);
+    if (main?.windowId != null) return main.windowId;
+  }
+  const cuTabs = await chrome.tabs.query({ url: 'https://app.clickup.com/*' }).catch(() => []);
+  if (cuTabs.length && cuTabs[0].windowId != null) return cuTabs[0].windowId;
+  const win = await chrome.windows?.getLastFocused?.().catch(() => null);
+  return win?.id ?? undefined;
+}
+
+async function createChildTab(ctrl, url) {
+  const windowId = await pickWindowId(ctrl);
+  const opts = { url, active: false };
+  if (windowId != null) opts.windowId = windowId;
+  return chrome.tabs.create(opts);
+}
+
+async function dispatch(ctrl, job) {
+  try {
+    const isSync = job.kind === 'sync';
+    ensure(job.workspace === ctrl.ws, 'Workspace задания не совпадает с активным контроллером');
+    ensure(!ctrl.adminChat || job.conversationId !== ctrl.adminChat, 'Нельзя отправить задание в главный чат');
+    ensure(!job.conversationId || valid(job.conversationId), 'Некорректный ID агента');
+    if (isSync) ensure(valid(job.conversationId), 'Для чтения чата нужен conversationId');
+
+    const peers = await related(job.workspace, job.conversationId);
+    let child, createdForSync = false;
+    if (isSync) {
+      const reusable = peers.find(t => !t.active && !t.pinned && !t.discarded && !t.pendingUrl);
+      if (reusable && !(await getSession(jobKey(reusable.id)))) {
+        child = reusable;
+      }
+      if (!child) {
+        const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
+        child = await createChildTab(ctrl, url);
+        createdForSync = true;
+      }
+    } else if (peers.length) {
+      ensure(job.conversationId, 'Открыт другой новый чат с общим черновиком. Сохраните его и закройте вкладку.');
+      ensure(peers.length === 1, 'Закройте дублирующиеся вкладки этого агента');
+      child = peers[0];
+      const own = await getSession(ownKey(child.id));
+      ensure(own?.agent === job.agentId && own.chat === job.conversationId && !child.active && !child.pinned && !child.discarded && !child.pendingUrl && !(await getSession(jobKey(child.id))),
+        'Чат уже открыт вручную или активен. Сохраните черновик и закройте вкладку перед продолжением.');
+      const p = await probe(child.id);
+      ensure(matches(p, job.workspace, job.conversationId) && p.empty && !p.busy, 'У агента есть черновик или незавершённый ответ');
+    } else {
+      // Closed agent chat (or fresh new agent): open reliably by saved conversationId regardless of main tab state.
+      const url = `https://app.clickup.com/${job.workspace}/ai/brain` + (job.conversationId ? '?conversationId=' + job.conversationId : '');
+      child = await createChildTab(ctrl, url);
+    }
+
+    const j = { ...job, kind: isSync ? 'sync' : 'send', createdForSync, tab: child.id, session: ctrl.session, phase: 'opening', until: Date.now() + (isSync ? 90000 : 75000) };
+    await putSession(jobKey(child.id), j);
+    wake(child.id);
+  } catch (e) {
+    const errText = cleanError(e);
+    try {
+      const r = await post('fail', { ...base(job), error: errText });
+      await cache(job.workspace, r.roster);
+    } catch (netErr) {
+      if (netErr.temporary) {
+        const key = failKey(job.id);
+        await putSession(key, { ...base(job), key, phase: 'outbox', op: 'fail', payload: { error: errText }, again: Date.now() + 3500, discardAt: Date.now() + 1200000 });
+      }
+    }
+  }
+}
+
+async function resolveLiveConfig(ctrl) {
+  // Try the remembered admin tab first, without failing if it was closed or switched.
+  if (ctrl.adminTabId != null) {
+    const p = await probe(ctrl.adminTabId).catch(() => null);
+    if (p?.ws === ctrl.ws && p.config) return saveCfg(ctrl.ws, p.config);
+  }
+  const saved = ctrl.lastConfig || await getSavedCfg(ctrl.ws);
+  return saved;
+}
+
+// Single authoritative bridge poller running in the Service Worker.
+async function swPollOnce() {
+  if (swPolling) return;
+  swPolling = true;
+  let nextMs = 0;
+  try {
+    await sweepJobs();
+    const ctrl = await getController();
+    if (!ctrl?.enabled) {
+      clearSwTimer();
+      try { await chrome.alarms?.clear(ALARM_NAME); } catch { }
+      return;
+    }
+    const roster = await cached(ctrl.ws);
+    const liveCfg = await resolveLiveConfig(ctrl);
+    let connection = 'online', error = '', lastPollAt = Date.now();
+    try {
+      const r = await post('next', {
+        workspace: ctrl.ws,
+        admin: ctrl.adminChat || null,
+        config: liveCfg || null,
+        rev: roster?.rev ?? null,
+        extVersion: EXT_VER,
+      });
+      ensure(r.v === PROTO, 'Нужна соответствующая версия моста (v3)');
+      if (r.savedConfig) await saveCfg(ctrl.ws, r.savedConfig);
+      if (r.roster) await cache(ctrl.ws, r.roster);
+      if (r.job) {
+        await dispatch(ctrl, r.job);
+      }
+      await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · ${ctrl.ws} · мост подключён`);
+      nextMs = 1800;
+    } catch (e) {
+      connection = e.temporary ? 'offline' : 'error';
+      error = cleanError(e);
+      // Never auto-disable on transient bridge restart/offline; keep retrying.
+      await setGlobalBadge('...', '#B74D17', `ClickUp Agents ON · ожидание моста (${error})`);
+      nextMs = 4000;
+    }
+    await putSession('bridge_status', { connection, error, lastPollAt, ws: ctrl.ws });
+  } finally {
+    swPolling = false;
+    if (nextMs) scheduleSwPoll(nextMs);
+  }
+}
+
+async function deliver(j, s, loc) {
+  if (j.phase === 'outbox') {
+    if (j.again <= Date.now()) return (await flush(j)).pending ? { mode: 'pending' } : { mode: 'idle' };
+    return { mode: 'pending' };
+  }
+  if (j.doc) {
+    if (j.doc !== s.documentId) await fail(j, 'Страница перезагружена. Повторная отправка заблокирована.');
+    return { mode: 'idle' };
+  }
+  if (j.until <= Date.now() || !matches(loc, j.workspace, j.conversationId) || !s.documentId) {
+    await fail(j, 'Неверный адрес или истекло время открытия вкладки');
+    return { mode: 'idle' };
+  }
+  await putSession(jobKey(j.tab), { ...j, doc: s.documentId, phase: 'preparing' });
+  return { mode: 'job', job: { id: j.id, kind: j.kind || 'send', workspace: j.workspace, conversationId: j.conversationId, prompt: j.prompt, model: j.model, effort: j.effort } };
+}
+
+async function stage(m, j) {
+  if (m.type === 'cua:fail') return fail(j, m.error);
+  try {
+    const tab = await chrome.tabs.get(j.tab), loc = locationOf(tab.pendingUrl || tab.url);
+    if (m.type === 'cua:heartbeat') {
+      if (j.phase !== 'running') return { ok: true, active: false };
+      ensure(same(m, j), 'Другая модель или effort');
+      try {
+        const ack = await post('heartbeat', { ...base(j), generating: !!m.generating });
+        if (ack.active === false) return { ok: true, active: false };
+        await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000 });
+        return { ok: true, active: true, deadline: ack.deadline };
+      } catch (netErr) {
+        if (netErr.temporary) {
+          // Keep tab alive during temporary bridge blip.
+          await putSession(jobKey(j.tab), { ...j, until: Date.now() + 1200000 });
+          return { ok: true, active: true, pending: true };
+        }
+        return { ok: false, active: false, error: cleanError(netErr) };
+      }
+    }
+    ensure(j.until > Date.now(), 'Задание устарело');
+    if (m.type === 'cua:synced') {
+      ensure(j.kind === 'sync', 'Неверный тип задания для synced');
+      ensure(matches(loc, j.workspace, j.conversationId), 'Адрес чата изменился при чтении');
+      ensure(Array.isArray(m.messages), 'Ожидается массив сообщений');
+      return finish(j, 'synced', { conversationId: j.conversationId, title: String(m.title || '').slice(0, 200), messages: m.messages });
+    }
+    ensure(same(m, j), 'Другая модель или effort');
+    if (m.type === 'cua:arm') {
+      ensure(j.kind !== 'sync' && j.phase === 'preparing' && matches(loc, j.workspace, j.conversationId) && !tab.active && !tab.pinned, 'Изменилась вкладка агента');
+      const ctrl = await getController();
+      ensure(ctrl?.enabled && ctrl.ws === j.workspace, 'Фоновый приём отключён');
+      ensure(!ctrl.adminChat || j.conversationId !== ctrl.adminChat, 'Цель совпала с главным чатом');
+      ensure(!(await related(j.workspace, j.conversationId, j.tab)).length, 'Есть другая вкладка с тем же черновиком');
+      await post('arm', { ...base(j), conversationId: j.conversationId });
+      await putSession(jobKey(j.tab), { ...j, phase: 'armed', until: Date.now() + 85000 });
+      return { ok: true };
+    }
+    ensure(valid(m.conversationId) && matches(loc, j.workspace, m.conversationId) && (!j.conversationId || j.conversationId === m.conversationId) && (!j.admin || m.conversationId !== j.admin), 'Некорректный адрес ответа');
+    ensure(valid(m.userMessageId), 'Не найден ID нового сообщения');
+    if (m.type === 'cua:started') {
+      ensure(j.phase === 'armed', 'Нет разрешения на отправку');
+      const report = { ...base(j), conversationId: m.conversationId, userMessageId: m.userMessageId };
+      try { await post('started', report); } catch (e) { if (!e.temporary) throw e; await post('started', report); }
+      const active = { ...j, phase: 'running', conversationId: m.conversationId, userMessageId: m.userMessageId, until: Date.now() + 1200000 };
+      delete active.prompt;
+      await session.set({ [jobKey(j.tab)]: active, [ownKey(j.tab)]: { ws: j.workspace, chat: m.conversationId, agent: j.agentId } });
+      return { ok: true };
+    }
+    ensure(m.type === 'cua:done' && j.phase === 'running' && m.userMessageId === j.userMessageId && valid(m.answerMessageId), 'Ответ не относится к выданному поручению');
+    ensure(typeof m.answer === 'string' && m.answer.trim() && m.answer.length <= 500000, 'Ответ пуст или длиннее 500 000 символов. Откройте чат.');
+    return finish(j, 'done', { conversationId: j.conversationId, userMessageId: j.userMessageId, answerMessageId: m.answerMessageId, answer: m.answer });
+  } catch (e) { await fail(j, e); return { ok: false, error: cleanError(e) }; }
+}
+
+async function handle(m, s) {
+  if (s.id !== chrome.runtime.id || s.frameId !== 0 || !s.tab || !m?.type?.startsWith('cua:')) return null;
+  if (s.origin && s.origin !== 'https://app.clickup.com') return null;
+  const tab = s.tab.id;
+  const j = await getSession(jobKey(tab));
+  const current = await chrome.tabs.get(tab).catch(() => null);
+  if (!current) return { mode: 'idle' };
+  const loc = locationOf(current.pendingUrl || current.url);
+  if (j) {
+    if (m.type === 'cua:poll') return deliver(j, s, loc);
+    if (j.phase === 'outbox' || m.id !== j.id || !j.doc || j.doc !== s.documentId) return { ok: false, error: 'Устаревшая страница' };
+    return stage(m, j);
+  }
+  const ctrl = await getController();
+  if (!ctrl?.enabled) return { mode: 'idle' };
+  if (m.type === 'cua:off') { await disableController(); return { mode: 'idle' }; }
+  if (!loc || loc.ws !== ctrl.ws) return { mode: 'idle' };
+  // Never show the admin panel inside a child agent tab owned by the extension.
+  const own = await getSession(ownKey(tab));
+  if (own && matches(loc, own.ws, own.chat)) return { mode: 'idle' };
+  const roster = await cached(ctrl.ws);
+  if (loc.chat && roster?.agents?.some(x => x.conversationId === loc.chat)) return { mode: 'idle' };
+
+  if (m.type === 'cua:history') {
+    ensure(/^a_[a-f0-9-]{36}$/.test(m.agentId), 'Неверный ID агента');
+    return post('history', { workspace: ctrl.ws, admin: ctrl.adminChat || null, agentId: m.agentId, offset: m.offset || 0 });
+  }
+  if (m.type === 'cua:transcript') {
+    ensure(/^a_[a-f0-9-]{36}$/.test(m.agentId), 'Неверный ID агента');
+    return post('transcript', { workspace: ctrl.ws, admin: ctrl.adminChat || null, agentId: m.agentId, offset: m.offset || 0 });
+  }
+  if (m.type === 'cua:sync') {
+    ensure(/^a_[a-f0-9-]{36}$/.test(m.agentId) || valid(m.chat), 'Неверный ID агента или чата');
+    const r = await post('sync-request', { workspace: ctrl.ws, admin: ctrl.adminChat || null, agentId: m.agentId, chat: m.chat, name: m.name, role: m.role });
+    await cache(ctrl.ws, r.roster);
+    scheduleSwPoll(60);
+    return r;
+  }
+  if (m.type === 'cua:poll') {
+    if (m.config) await saveCfg(ctrl.ws, m.config);
+    const bs = await getSession('bridge_status');
+    // Keep the SW poll loop warm whenever a Brain tab checks in, without double-calling /next.
+    if (!bs?.lastPollAt || Date.now() - bs.lastPollAt > 2000) {
+      await swPollOnce();
+    }
+    const freshBs = (await getSession('bridge_status')) || { connection: 'offline', error: 'Ожидание опроса моста' };
+    const freshRoster = await cached(ctrl.ws);
+    const savedCfg = await getSavedCfg(ctrl.ws);
+    return {
+      mode: 'admin',
+      persistent: true,
+      connection: freshBs.connection,
+      error: freshBs.error || '',
+      ws: ctrl.ws,
+      chat: loc.chat || ctrl.adminChat || null,
+      savedConfig: savedCfg,
+      revision: freshRoster?.rev ?? null,
+      roster: freshRoster && (m.rev !== freshRoster.rev || m.workspace !== ctrl.ws) ? freshRoster : undefined,
+    };
+  }
+  return null;
+}
+
+chrome.runtime.onMessage.addListener((m, s, reply) => {
+  serial(() => handle(m, s)).then(reply, e => reply({ ok: false, error: cleanError(e) }));
+  return true;
+});
+
+async function changed(tab, url, removed = false) {
+  const loc = locationOf(url), ctrl = await getController(), j = await getSession(jobKey(tab)), own = await getSession(ownKey(tab));
+  // Closing or navigating away from the admin tab MUST NOT stop SW background polling!
+  if (ctrl?.enabled && ctrl.adminTabId === tab && (removed || !matches(loc, ctrl.ws, ctrl.adminChat))) {
+    await saveController({ ...ctrl, adminTabId: null });
+  }
+  if (own && (removed || !matches(loc, own.ws, own.chat))) await session.remove(ownKey(tab));
+  if (!j || j.phase === 'outbox') return;
+  if (!removed && j.phase === 'armed' && !j.conversationId && loc?.ws === j.workspace && (!j.admin || loc.chat !== j.admin)) return;
+  if (removed || !matches(loc, j.workspace, j.conversationId)) await fail(j, removed ? 'Вкладка агента закрыта' : 'Агент перешёл в другой чат');
+}
+
+chrome.tabs.onRemoved.addListener(tab => { serial(() => changed(tab, null, true)); });
+chrome.tabs.onUpdated.addListener((tab, info) => {
+  if (info.url) {
+    serial(async () => {
+      await changed(tab, info.url);
+      if (info.url.startsWith('https://app.clickup.com/')) {
+        const ctrl = await getController();
+        if (ctrl?.enabled) scheduleSwPoll(200);
+      }
+    });
+  }
+});
+chrome.tabs.onReplaced.addListener((_, old) => { serial(() => changed(old, null, true)); });
+
+async function boot() {
+  const ctrl = await getController();
+  if (!ctrl?.enabled) return;
+  await ensureAlarm();
+  await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · workspace ${ctrl.ws} (фоновый приём)`);
+  scheduleSwPoll(150);
+}
+chrome.runtime.onStartup?.addListener(() => { serial(boot); });
+chrome.runtime.onInstalled?.addListener(() => { serial(boot); });
+chrome.alarms?.onAlarm.addListener(alarm => {
+  if (alarm.name !== ALARM_NAME) return;
+  serial(() => swPollOnce());
+});
+serial(boot);

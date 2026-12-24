@@ -186,6 +186,45 @@ const PROMPTS: &[Prompt] = &[
             ))
         },
     },
+    Prompt {
+        name: "clickup_subagents",
+        title: "Субагенты ClickUp Brain",
+        description: "Проверить доступность расширения ClickUpAgents, workspace, роли и список субагентов (только для ClickUp Brain).",
+        arguments: &[(
+            "workspace",
+            false,
+            "ID workspace ClickUp (строка цифр, если нужно указать явно)",
+        )],
+        tools: &[
+            "clickup_agent_capabilities",
+            "clickup_list_agents",
+            "clickup_list_agent_roles",
+        ],
+        generate: |a| {
+            let mut args = json!({});
+            if let Some(ws) = a.get("workspace").and_then(V::as_str) {
+                let bytes = ws.as_bytes();
+                ensure!(
+                    !bytes.is_empty()
+                        && bytes.len() <= 32
+                        && bytes[0].is_ascii_digit()
+                        && bytes[0] != b'0'
+                        && bytes.iter().all(u8::is_ascii_digit),
+                    "workspace: укажите строку десятичных цифр без ведущих нулей."
+                );
+                args["workspace"] = json!(ws);
+            }
+            Ok((
+                json!({
+                    "clickup_agent_capabilities": args,
+                    "clickup_list_agents": args,
+                    "clickup_list_agent_roles": args
+                }),
+                "Эти инструменты (clickup_*) предназначены ТОЛЬКО для ClickUp AI Brain с активным расширением ClickUpAgents; не используй их с других платформ. Начни с проверки capabilities (platform=clickup, extensionConnected, config, activeSlots/maxSlots/freeSlots), затем просмотри существующих агентов и роли.\n\
+                 Переиспользуй подходящего специалиста через clickup_send_agent вместо создания дубликатов. Если нужный агент занят — клонируй его через clickup_clone_agent. Не повторяй отправку после таймаута или статуса check без проверки исходного чата. Для долгих задач (>3 мин) вызывай clickup_wait_agent повторно до done=true.",
+            ))
+        },
+    },
 ];
 
 // A prompt must not ask the model to rely on tools missing from this installation.
