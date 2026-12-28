@@ -15,8 +15,18 @@ const labels=e=>e?unique([e.innerText,...[e,...e.querySelectorAll('[aria-label],
 const label=e=>labels(e).join(' ');
 const matchesLabel=(el,re)=>labels(el).some(s=>re.test(s));
 const button=(re,root)=>single(all(control,root).filter(e=>matchesLabel(e,re)));
-const generating=(root=document,relevant=()=>true)=>all('button,[role=button]',root).some(e=>matchesLabel(e,/^(?:Stop(?: generating(?: response)?| response)?|Остановить(?: генерацию(?: ответа)?| ответ)?)(?:\s*\(Esc\))?$/i) && relevant(e))
-  || all('[data-is-streaming="true"],[data-generating="true"]',root).some(relevant);
+const stopLabel=/^(?:Stop(?: generating(?: response)?| response)?|Остановить(?: генерацию(?: ответа)?| ответ)?)(?:\s*\(Esc\))?$/i;
+const streamingSelector='[data-is-streaming="true"],[data-generating="true"],cu-content-assistant-comment-eyebrow[aria-busy="true"],[data-test="content-assistant-comment-eyebrow__label"].animate-shimmer';
+const hasStopButton=(root=document,relevant=()=>true)=>all('button,[role=button]',root).some(e=>(
+  matchesLabel(e,stopLabel) || e.getAttribute('data-test')==='refinement-prompt-stop-button' || !!e.closest?.('cu-ai-stop-button,cu-content-assistant-eyebrow-stop')
+) && relevant(e));
+function activeStream(signal){
+  if(signal.matches?.('[data-is-streaming=true],[data-generating=true]'))return true;
+  const eyebrow=signal.closest?.('cu-content-assistant-comment-eyebrow');
+  return !eyebrow || !/^(?:Finished in|Completed in|Завершено за)\s/i.test(clean(eyebrow.innerText));
+}
+const generating=(root=document,relevant=()=>true)=>hasStopButton(root,relevant)
+  || all(streamingSelector,root).some(e=>activeStream(e)&&relevant(e));
 function assert(ok,message){if(!ok)throw Error(message);}
 function route(){
   const u=new URL(location.href), path=u.pathname.match(/^\/([1-9]\d{0,31})\/ai\/brain\/?$/), ids=u.searchParams.getAll('conversationId');
@@ -53,15 +63,33 @@ function editor(){
   return single(all('[contenteditable=true],[contenteditable=plaintext-only],textarea').filter(e=>!e.parentElement?.closest('[contenteditable=true],[contenteditable=plaintext-only]') && !e.disabled && !e.readOnly && e.getAttribute('aria-disabled')!=='true'));
 }
 const raw=e=>String(e?.value??e?.innerText??'').replace(/\r\n?/g,'\n');
+function composerScope(e){
+  if(!e)return null;
+  const native=e.closest?.('cu-refinement-prompt,cu-chat-brain-dm-input,[data-testid="brain-composer"],[data-test="refinement-prompt"]');
+  if(native && !native.querySelector('a[href*="/chat/"][href*="/t/"]'))return native;
+  const form=e.closest?.('form,[role=form]');
+  return form && !form.querySelector('a[href*="/chat/"][href*="/t/"]') ? form : null;
+}
 function hasExtras(e,scope){
   return !!e.querySelector('img,video,[data-mention],[contenteditable=false]:not([aria-hidden=true])')
-    || [...scope.querySelectorAll('input[type=file]')].some(f=>f.files?.length)
-    || all('button,[role=button]',scope).some(x=>matchesLabel(x,/^(?:Remove attachment|Remove file|Удалить вложение|Убрать файл)/i));
+    || !!(scope && [...scope.querySelectorAll('input[type=file]')].some(f=>f.files?.length))
+    || !!(scope && all('button,[role=button]',scope).some(x=>matchesLabel(x,/^(?:Remove attachment|Remove file|Удалить вложение|Убрать файл)/i)));
 }
 function empty(e){
-  return !!e && !raw(e).replace(/[\n\u200B\uFEFF]/gu,'').length && !hasExtras(e,e.closest('form,[role=form]')||e.parentElement);
+  const scope=composerScope(e)||e?.closest?.('form,[role=form]')||e?.parentElement;
+  return !!e && !raw(e).replace(/[\n\u200B\uFEFF]/gu,'').length && !hasExtras(e,scope);
 }
-function inspect(){const loc=route();return loc?{...loc,config:config(),empty:empty(editor()),busy:generating()}:null;}
+function isOwnStaleDraft(e,prevPrompt){
+  if(!e || typeof prevPrompt!=='string' || !prevPrompt.trim())return false;
+  const scope=composerScope(e)||e.closest?.('form,[role=form]')||e.parentElement;
+  return !hasExtras(e,scope) && samePrompt(raw(e),prevPrompt);
+}
+function inspect(prevPrompt=null){
+  const loc=route();
+  if(!loc)return null;
+  const ed=editor();
+  return {...loc,editor:!!ed,config:config(),empty:empty(ed),ownStaleDraft:isOwnStaleDraft(ed,prevPrompt),busy:generating()};
+}
 async function wait(read,why,ms=18000,interval=320){
   const end=Date.now()+ms;
   do {const result=read();if(result)return result;await pause(interval);}while(Date.now()<end);
@@ -70,7 +98,8 @@ async function wait(read,why,ms=18000,interval=320){
 async function selectModel(job){
   if(same(config(),job))return;
   const main=picker();assert(enabled(main),'Не найден однозначный выбор модели');main.click();
-  const rows=()=>all('[role=menuitemradio],[role=radio],[role=option],[role=menuitem],[role=menu] button,.cdk-overlay-pane button').filter(x=>enabled(x)&&x!==main&&!x.contains(main)&&!main.contains(x));
+  const rows=()=>all('[role=menuitemradio],[role=radio],[role=option],[role=menuitem],[role=menu] button,.cdk-overlay-pane button')
+    .filter(x=>enabled(x) && !x.closest('[aria-hidden=true],[hidden]') && x!==main && !x.contains(main) && !main.contains(x));
   const read=x=>{
     const combined=[label(x),...[...x.querySelectorAll('span')].map(n=>n.innerText)].join(' ');
     const parsed=parse(combined);
@@ -85,13 +114,15 @@ async function selectModel(job){
   const opt=await wait(()=>{
     const items=rows();
     const found=items.filter(x=>same(read(x),job));
-    const match=single(found.filter(x=>!found.some(y=>x!==y&&x.contains(y))));
+    const leaves=found.filter(x=>!found.some(y=>x!==y&&x.contains(y)));
+    const match=single(leaves) || single(leaves.filter(x=>x.matches('[role=menuitemradio],[role=option],[role=radio]')));
     if(match)return match;
     const more=single(items.filter(x=>matchesLabel(x,/^(?:Show more|Показать ещ[её])$/i)));
     if(more&&!expanded){expanded=true;more.click();}
   },'Не удалось раскрыть меню модели',12000).catch(()=>{
     const seen=rows().map(read).filter(Boolean).map(c=>c.model+' '+c.effort);
-    throw Error('Нет точной пары. Show more: '+expanded+'; модели: '+unique(seen).join(', ').slice(0,320));
+    const count=rows().filter(x=>same(read(x),job)).length;
+    throw Error(`Не подтверждён выбор ${job.model} ${job.effort}: точных совпадений ${count}; Show more: ${expanded}; варианты: ${unique(seen).join(', ').slice(0,260)}`);
   });
   opt.click();await wait(()=>same(config(),job),'Не удалось подтвердить выбор модели',8000);
 }
@@ -107,6 +138,23 @@ function markers(ws){
     if(!CHAT_ORIGINS.has(u.origin)||!m||m[1]!==ws||seen.has(m[3]))continue;
     if(u.origin==='https://app.clickup.com' && !isTimestampLink(a.textContent))continue;
     seen.add(m[3]);arr.push({a,id:m[3],thread:m[2]});
+  }
+  // Consecutive ClickUp messages omit the timestamp link. A compact row
+  // inherits the preceding sender and has its own decimal thread id.
+  if(arr.length && typeof document.querySelectorAll==='function'){
+    const sel='[data-test="chat-item-presentational__container"]';
+    const owners=new Map(arr.map(m=>[m.a.closest(sel),m]));
+    let prev=null;
+    for(const box of all(sel)){
+      if(owners.has(box)){prev=owners.get(box);continue;}
+      if(!prev || box.getAttribute('data-chat-item-compact')!=='true'){prev=null;continue;}
+      const body=single(all('[data-test="chat-item-content-area__message-body"] [data-chat-thread-id]',box));
+      const id=body?.getAttribute('data-chat-thread-id');
+      if(!/^[1-9]\d{0,31}$/.test(id||'') || seen.has(id) || BigInt(id)<=BigInt(prev.id) || body.closest(sel)!==box)continue;
+      const a=box.querySelector('[data-test="chat-item-left-column-timestamp"]')||body;
+      seen.add(id);arr.push({a,id,thread:prev.thread,compact:box,body,source:prev});
+    }
+    arr.sort((a,b)=>a.a===b.a?0:after(a.a,b.a)?-1:1);
   }
   return arr;
 }
@@ -156,8 +204,21 @@ function extractReasoning(box){
   const parts=[];
   const seen=new Set();
   const push=s=>{const t=String(s||'').replace(/\r\n?/g,'\n').trim();if(t && !seen.has(t)){seen.add(t);parts.push(t);}};
-  for(const el of box.querySelectorAll('details,[data-testid*="think" i],[data-testid*="reason" i],[data-testid*="step" i],[class*="think" i],[class*="reason" i],[class*="thought" i]')){
-    if(el.closest('pre,code,[contenteditable=true]'))continue;
+  const eyebrowLabel=box.querySelector('[data-test="content-assistant-comment-eyebrow__label"]');
+  if(eyebrowLabel && !eyebrowLabel.closest?.('pre,code,[contenteditable=true]')){
+    const t=clean(eyebrowLabel.textContent||'');
+    if(t)stepsSummary=t.slice(0,160);
+  }
+  for(const item of box.querySelectorAll('cu-content-assistant-eyebrows-timeline .stack-item')){
+    if(item.closest?.('pre,code,[contenteditable=true]'))continue;
+    const lbl=clean(item.querySelector('.stack-item-label-row')?.textContent||'');
+    const rsn=(item.querySelector('cu-content-assistant-eyebrows-reasoning,.stack-item-reasoning')?.textContent||'').replace(/\r\n?/g,'\n').trim();
+    if(lbl && rsn && rsn!==lbl)push(`${lbl}\n${rsn}`);
+    else if(rsn)push(rsn);
+    else if(lbl)push(lbl);
+  }
+  for(const el of box.querySelectorAll('details,cu-content-assistant-eyebrows-reasoning,[data-testid*="think" i],[data-testid*="reason" i],[data-testid*="step" i],[class*="think" i],[class*="reason" i],[class*="thought" i]')){
+    if(el.closest?.('pre,code,[contenteditable=true]') || el.closest?.('cu-content-assistant-eyebrows-timeline .stack-item'))continue;
     const sum=el.tagName==='DETAILS'?clean(el.querySelector('summary')?.textContent||''):'';
     if(sum && !stepsSummary)stepsSummary=sum.slice(0,160);
     // Read textContent so even collapsed <details> content is harvested safely without layout jank.
@@ -175,12 +236,36 @@ function extractReasoning(box){
 function tryExpandReasoning(box){
   let clicked=false;
   for(const b of all('button,[role=button]',box)){
-    if(b.getAttribute('aria-expanded')==='false' && matchesLabel(b,/(?:Finished in \d+ step|Show thinking|Thought for|Рассужден|Шаги)/i)){
+    if(b.getAttribute('aria-expanded')==='false' && (
+      b.getAttribute('data-test')==='content-assistant-comment-eyebrow__trigger'
+      || matchesLabel(b,/(?:Finished in \d+ step|Show thinking|Thought for|Рассужден|Шаги|Завершено за \d+)/i)
+    )){
       try{b.click();clicked=true;}catch{}
     }
   }
   return clicked;
 }
+const assistantChromeSelector=[
+  'details:has(summary button)',
+  'cu-content-assistant-comment-eyebrow',
+  'cu-content-assistant-eyebrows-timeline',
+  'cu-content-assistant-eyebrows-reasoning',
+  'cu-content-assistant-eyebrow-stop',
+  'cu-content-assistant-follow-up-questions',
+  'cu-content-assistant-browser-recording',
+  'cu-browser-recording',
+  '[data-testid="browser-recording"]',
+  '[data-test^="browser-recording-"]',
+  '[data-test="assistant-progress"]',
+  '[data-testid="assistant-progress"]','[data-message-kind="progress"]','[data-test="content-assistant-progress-message"]',
+  '[data-test="streaming-ai-comment-usage"]',
+  '[data-test="comment-interaction-log-container__pill"]',
+  '[data-test^="content-assistant-comment-eyebrow"]',
+  '[data-test^="content-assistant-eyebrows-timeline"]',
+  '[data-test^="eyebrow-"]',
+  '[data-testid*="think" i]',
+  '[data-testid*="reason" i]',
+].join(',');
 const compareMessages=(a,b)=>BigInt(a.messageId)<BigInt(b.messageId)?-1:BigInt(a.messageId)>BigInt(b.messageId)?1:0;
 const headerSelector='header,[data-testid="message-header"],[class$="message-header" i],.message-header';
 const retryLabel=/^(?:Retry|Retry response|Regenerate(?: response| answer)?|Повторить|Повторить ответ|Сгенерировать заново)$/i;
@@ -191,7 +276,7 @@ function findMessageContainer(el,prevEl,nextEl){
   for(let box=el.parentElement;box && box!==document.body;box=box.parentElement){
     if((prevEl && box.contains(prevEl)) || (nextEl && box.contains(nextEl)) || box.querySelector('textarea,[contenteditable=true]'))break;
     best=box;
-    if(box.matches('article,[role=listitem],[data-message-id]'))break;
+    if(box.matches('article,[role=listitem],[data-message-id],[data-test="chat-item-presentational__container"]'))break;
   }
   return best;
 }
@@ -209,6 +294,15 @@ function turnIdentity(header,declared,hasRetry){
 }
 function readTurn(marks,i,links){
   const m=marks[i], prev=marks[i-1], next=marks[i+1];
+  if(m.compact){
+    const at=marks.indexOf(m.source);
+    if(at<0||at>=i)return null;
+    const base=readTurn(marks,at,false);
+    if(!base)return null;
+    const box=m.compact, actions=all('button,[role=button]',box);
+    const content=plain((m.body.querySelector('[data-test="quill-delta-to-html__comment"]')||m.body).cloneNode(true),links);
+    return {box,actions,identifiedUser:base.identifiedUser,row:{...base.row,messageId:m.id,content,tsText:clean(m.a.textContent)}};
+  }
   const box=findMessageContainer(m.a,prev?.a,next?.a);
   if(!box)return null;
   const header=m.a.parentElement.closest(headerSelector);
@@ -222,9 +316,19 @@ function readTurn(marks,i,links){
   const {role,model,author:name,identifiedUser}=turnIdentity(clean(author?.textContent)||meta.textContent,declared,actions.some(b=>matchesLabel(b,retryLabel)));
   const br=document.createRange();br.setStartAfter(local && local!==box?local:m.a);br.setEnd(box,box.childNodes.length);
   const clone=br.cloneContents();
-  if(role==='assistant')clone.querySelectorAll('details:has(summary button),[data-testid*="think" i],[data-testid*="reason" i]').forEach(n=>n.remove());
-  let content=plain(clone,links);
-  if(!content && next){
+  if(role==='assistant'){
+    for(const n of clone.querySelectorAll(assistantChromeSelector)){
+      if(!n.closest?.('pre,code,blockquote'))n.remove();
+    }
+  }
+  // During generation the row can also contain "Brain is thinking".
+  // Only the Quill message body is evidence of a user's exact input.
+  const userBody=role==='user' && single([...box.querySelectorAll('[data-test="chat-item-content-area__message-body"] [data-test="quill-delta-to-html__comment"]')]);
+  // Prefer an explicit final body. Do not erase matching words from prose or code.
+  const finalBody=role==='assistant' && single([...clone.querySelectorAll('[data-message-kind="final"],[data-test="content-assistant-final-answer"],[data-testid="assistant-final-answer"]')]
+    .filter(e=>!e.closest('pre,code,blockquote')));
+  let content=plain(userBody?userBody.cloneNode(true):finalBody?finalBody.cloneNode(true):clone,links);
+  if(!content && next && role!=='assistant'){
     const end=next.a.closest(headerSelector)||next.a.parentElement;
     if(end && !end.contains(m.a) && after(m.a,end)){
       const range=document.createRange();range.setStartAfter(m.a);range.setEndBefore(end);
@@ -237,10 +341,11 @@ function readTurn(marks,i,links){
 function runGenerating(job,receipt,cursor){
   // A previous progress card can retain its streaming flag after the final
   // answer has mounted. Do not ignore a Stop control or an ambiguous signal.
+  if(hasStopButton(document))return true;
   let marks;
-  return generating(document,signal=>{
-    if(signal.matches('button,[role=button]'))return true;
-    const row=signal.closest('article,[role=listitem],[data-message-id]');
+  return all(streamingSelector,document).some(signal=>{
+    if(!activeStream(signal))return false;
+    const row=signal.closest('article,[role=listitem],[data-message-id],[data-test="chat-item-presentational__container"]');
     if(!row || row.querySelector('textarea,[contenteditable=true],[contenteditable=plaintext-only]'))return true;
     marks??=markers(job.workspace);
     const owner=single(marks.filter(m=>row.contains(m.a)));
@@ -248,8 +353,7 @@ function runGenerating(job,receipt,cursor){
   });
 }
 function terminalReply({box,actions}){
-  if(box.matches('[aria-busy=true],[data-is-streaming=true],[data-generating=true]') ||
-     box.querySelector('[aria-busy=true]') || generating(box))return false;
+  if(box.matches('[data-is-streaming=true],[data-generating=true]') || generating(box))return false;
   // A stable piece of text, a tool update or Copy alone is not a final answer.
   const action=re=>actions.some(e=>enabled(e) && matchesLabel(e,re));
   return box.matches('[data-message-status="completed" i],[data-response-status="completed" i],[data-is-complete=true]') ||
@@ -265,20 +369,26 @@ function answerFor(job,receipt,before,confirmed,cursor={},busy=runGenerating(job
   fresh.sort((a,b)=>BigInt(a.m.id)<BigInt(b.m.id)?-1:BigInt(a.m.id)>BigInt(b.m.id)?1:0);
   const tip=fresh.at(-1)?.m.id;
   cursor.missing='нет новой реплики с подтверждённой привязкой к вопросу';
-  if(!tip || (!anchor && tip!==cursor.bound) || (cursor.latest && BigInt(tip)<BigInt(cursor.latest)))return;
-  cursor.latest=tip;
+  if(!tip || (!anchor && tip!==cursor.bound) || (cursor.latest && !confirmed.has(cursor.latest) && BigInt(tip)<BigInt(cursor.latest)))return;
+  if(cursor.foreign && !confirmed.has(cursor.foreign)){
+    cursor.missing='после задания появился неподтверждённый вопрос';return;
+  }
   if(busy && cursor.bound===tip)return;
   const replies=[];
   let signature=null;
   for(const {i} of fresh){
     const turn=readTurn(marks,i,true);
-    if(!turn || turn.identifiedUser)return; // Never cross a subsequent, unrelated user turn.
+    if(!turn)return;
+    if(turn.identifiedUser){cursor.foreign=turn.row.messageId;cursor.missing='новый вопрос без квитанции';return;}
+    if(turn.row.role==='assistant' && turn.row.model && turn.row.model.toLowerCase()!==job.model.toLowerCase())throw Error('Ответ подписан другой моделью. Проверьте вкладку.');
     if(turn.row.role!=='assistant'){signature=null;continue;}
     if(turn.row.model)signature=turn.row.model;
     replies.push(turn);
   }
   const last=replies.at(-1);
   if(!last || last.row.messageId!==tip)return;
+  // A transient incoming user row is not an answer watermark. It may be compacted out of the turn.
+  if(last.row.model || signature)cursor.latest=tip;
   // Consecutive assistant messages can share one header. Cache its model only
   // for the exact bound reply, never across a different turn or a new run.
   if(cursor.bound!==tip)cursor.model=null;
@@ -290,11 +400,12 @@ function answerFor(job,receipt,before,confirmed,cursor={},busy=runGenerating(job
   if(!cursor.model || (!last.row.model && !same(config(),job)))return;
   assert(cursor.model.toLowerCase()===job.model.toLowerCase(),'Ответ подписан другой моделью. Проверьте вкладку.');
   const messages=[],answerParts=[],reasoningParts=[];
+  // Preserve each message and timestamp but return only the terminal assistant body as answer.
   for(const {box,row} of replies){
     const rInfo=extractReasoning(box);
     if(row.content || rInfo.reasoning){
       messages.push({...row,stepsSummary:rInfo.stepsSummary,reasoning:rInfo.reasoning||null});
-      if(row.content)answerParts.push(row.content);
+      if(row.messageId===tip && row.content)answerParts.push(row.content);
       if(rInfo.reasoning)reasoningParts.push(rInfo.stepsSummary?`[${rInfo.stepsSummary}]\n${rInfo.reasoning}`:rInfo.reasoning);
       else if(rInfo.stepsSummary)reasoningParts.push(`[${rInfo.stepsSummary}]`);
     }
@@ -387,21 +498,37 @@ function insertPrompt(input, prompt, canInsert=null){
 // Only a positively identified action in the same composer is eligible. Stop wins
 // even if an icon or tooltip still says Send during the transition.
 function steerAction(b){
-  const names=labels(b), meta=[...names,b.id,b.className,b.getAttribute('data-testid'),b.getAttribute('aria-description'),b.getAttribute('data-icon')].join(' ');
-  if(/stop|cancel|abort|interrupt|останов|прерва|отмен/i.test(meta))return 'stop';
+  const names=labels(b), meta=[...names,b.id,b.className,b.getAttribute('data-test'),b.getAttribute('data-testid'),b.getAttribute('aria-description'),b.getAttribute('data-icon')].join(' ');
+  if(/stop|cancel|abort|interrupt|останов|прерва|отмен/i.test(meta) || b.closest?.('cu-ai-stop-button,cu-content-assistant-eyebrow-stop'))return 'stop';
   if(/queue|next turn|очеред|следующ(?:ий|его) ход/i.test(meta))return 'queue';
   if(names.some(s=>/^(?:Steer(?: agent| response)?|Уточнить|Направить ответ)$/i.test(s)))return 'steer';
   if(names.some(s=>/^(?:Send(?: message| now)?|Отправить(?: сообщение| сейчас)?)(?:\s*\(Enter\))?$/i.test(s)))return 'send';
+  if(b.getAttribute('data-test')==='refinement-prompt-submit-button' || b.closest?.('cu-ai-send-button'))return 'send';
   return '';
 }
 function steerComposer(input){
   if(input.closest('dialog,[role=dialog],[role=menu],nav,[data-message-id]'))return null;
+  const native=input.closest('cu-refinement-prompt,cu-chat-brain-dm-input');
+  if(native && !native.querySelector('a[href*="/chat/"][href*="/t/"]') && !input.closest('form,[role=form]'))return native;
   for(let box=input.parentElement;box && box!==document.body;box=box.parentElement){
     if(box.querySelector('a[href*="/chat/"][href*="/t/"]'))return null;
-    if(generating(box) || box.matches('[data-testid*="brain-composer" i]'))return box;
+    if(generating(box) || box.matches('cu-chat-brain-dm-input,cu-refinement-prompt,[data-testid*="brain-composer" i],[data-test*="refinement-prompt" i]'))return box;
     if(box.matches('form,[role=form]'))break;
   }
   return null;
+}
+function turnHasFinalReply(job,receipt,confirmed){
+  const marks=markers(job.workspace);
+  const fresh=marks.map((m,i)=>({m,i})).filter(({m})=>m.thread===receipt.thread &&
+    BigInt(m.id)>BigInt(receipt.userMessageId) && !confirmed.has(m.id));
+  fresh.sort((a,b)=>BigInt(a.m.id)<BigInt(b.m.id)?-1:BigInt(a.m.id)>BigInt(b.m.id)?1:0);
+  let last=null;
+  for(const {i} of fresh){
+    const turn=readTurn(marks,i,false);
+    if(!turn || turn.identifiedUser)return false;
+    if(turn.row.role==='assistant')last=turn;
+  }
+  return !!last && !!last.row.content && terminalReply(last);
 }
 function steerControl(scope){
   const controls=all('button,[role=button]',scope).filter(b=>enabled(b) && !b.parentElement?.closest('button,[role=button]'));
@@ -434,7 +561,7 @@ async function attemptSteer(job,receipt,st,confirmed){
     }
     return true;
   };
-  if(!anchored() || !generating())return null;
+  if(!anchored() || !runGenerating(job,receipt,{}))return null;
   if(!currentTurn())return {error:'В чате уже есть другой вопрос. Уточнение не отправлено.'};
   const input=editor(), scope=input && steerComposer(input);
   if(!scope)return null; // Disabled while streaming: retry discovery, never a click.
@@ -442,60 +569,226 @@ async function attemptSteer(job,receipt,st,confirmed){
     .some(e=>clean(e.innerText)===clean(st.message));
   if(queued())return {error:'queued_next_turn'};
   if(!empty(input) || hasExtras(input,scope))return {error:'Есть черновик или вложение. Уточнение не отправлено.'};
-  let touched=false, inserting=false, inserted=false, clicked=false;
+  // ClickUp Brain DM replaces cu-ai-stop-button with cu-ai-send-button in the same
+  // slot as soon as text is typed (allowSendWhileGenerating). Capture pre-input state
+  // so we recognize the intentional Stop->Send swap without clicking on finished turns.
+  const activeAtEntry=Date.now();
+  const hadComposerStop=hasStopButton(document);
+  const hadSendButton=!!steerControl(scope);
+  const preMarks=markers(job.workspace);
+  const preOrigin=preMarks.findIndex(m=>m.id===receipt.userMessageId && m.thread===receipt.thread);
+  const sourceAuthor=preOrigin>=0 ? (readTurn(preMarks,preOrigin,false)?.row.author || null) : null;
+  let touched=false, inserting=false, inserted=false, clicked=false, observation=null;
   const intervene=e=>{if(e.isTrusted && !inserting)touched=true;};
   const events=['keydown','pointerdown','paste','drop','compositionstart','beforeinput','input'];
   const sameEditor=()=>!touched && anchored() && input.isConnected && input===editor() && scope.contains(input) && !hasExtras(input,scope);
-  const owned=()=>sameEditor() && (raw(input)===st.message || raw(input)===st.message+'\n');
+  const owned=()=>sameEditor() && samePrompt(raw(input),st.message);
   for(const e of events)window.addEventListener(e,intervene,true);
   try{
     // Send is commonly disabled (or absent) until text has actually been inserted.
     inserting=true;
-    inserted=insertPrompt(input,st.message,()=>sameEditor() && generating() && document.activeElement===input && empty(input));
+    inserted=insertPrompt(input,st.message,()=>sameEditor() && runGenerating(job,receipt,{}) && document.activeElement===input && empty(input));
     inserting=false;
     if(!inserted || !owned())return {error:'Редактор не подтвердил точный текст уточнения.'};
     await pause(250);
     const action=await wait(()=>!owned() ? {changed:true} : steerControl(scope),
-      'Нет однозначной кнопки живой отправки',2400,160).catch(()=>null);
+      'Нет однозначной кнопки живой отправки',4500,160).catch(()=>null);
     if(!owned())return {error:'Поле, черновик или чат изменились. Ничего не отправлено.'};
     if(!action || action!==steerControl(scope)){
       const onlyQueue=all('button,[role=button]',scope).some(b=>steerAction(b)==='queue');
-      return {error:onlyQueue?'Доступна только очередь следующего хода. Кнопка не нажата.':'Нет безопасной кнопки отправки уточнения.'};
+      const kinds=all('button,[role=button]',scope).map(b=>steerAction(b)).filter(Boolean);
+      return {error:onlyQueue?'Доступна только очередь следующего хода. Кнопка не нажата.':`Нет безопасной кнопки. Элементы: ${kinds.join(',')||'нет'}; не нажимал.`};
     }
     const marks=markers(job.workspace).filter(m=>m.thread===receipt.thread);
     const floor=marks.reduce((max,m)=>BigInt(m.id)>max?BigInt(m.id):max,BigInt(receipt.userMessageId));
-    if((!generating() && steerAction(action)!=='steer') || !currentTurn() || !owned() || action!==steerControl(scope))return {error:'Ход, генерация или кнопка изменились до отправки.'};
+    // ClickUp can remove both the Stop button and streaming indicator on
+    // entering text. Only bridge that transition for its real submit control
+    // in the same editor, shortly after observing live generation.
+    const nativeSubmit=action.getAttribute('data-test')==='refinement-prompt-submit-button' &&
+      !!action.closest?.('cu-ai-send-button');
+    const swappedStopToSend=Date.now()-activeAtEntry<3500 && steerAction(action)==='send' &&
+      (nativeSubmit || (hadComposerStop && !hadSendButton && !hasStopButton(scope)));
+    const stillActive=runGenerating(job,receipt,{}) || swappedStopToSend;
+    if(!currentTurn())return {error:'Появился новый вопрос до отправки.'};
+    if(turnHasFinalReply(job,receipt,confirmed))return {error:'До отправки уточнения уже появился финальный ответ.'};
+    if(!stillActive)return {error:'Пропал признак генерации, переход к Send не подтверждён.'};
+    if(!owned() || action!==steerControl(scope))return {error:'Изменились текст или кнопка отправки.'};
+    const clickedAt=Date.now();
+    observation={floor:String(floor),author:sourceAuthor,at:clickedAt};
     clicked=true;
     action.click();
-    return await wait(()=>{
-      if(!here() || touched)return {error:'unconfirmed'};
+    const observed=await wait(()=>{
+      // Quill can emit a trusted input event while clearing a submitted draft.
+      // After the one click, only read the bound conversation.
+      if(!here())return {error:'unconfirmed'};
       if(queued())return {error:'queued_next_turn'};
-      if(!generating())return {error:'unconfirmed'}; // Do not confirm against a later generation.
-      const current=editor();
-      if(current && !empty(current))return;
       const now=markers(job.workspace);
       const origin=now.findIndex(m=>m.id===receipt.userMessageId && m.thread===receipt.thread);
-      if(origin<0)return;
-      for(let i=origin+1;i<now.length;i++){
+      const expectedAuthor=origin>=0 ? (readTurn(now,origin,false)?.row.author || sourceAuthor) : sourceAuthor;
+      const startIdx=origin>=0 ? origin+1 : 0;
+      for(let i=startIdx;i<now.length;i++){
         const m=now[i];
         if(m.thread!==receipt.thread || BigInt(m.id)<=floor)continue;
         const turn=readTurn(now,i,false);
-        if(!turn?.identifiedUser || turn.row.content!==st.message)continue;
-        const source=readTurn(now,origin,false);
-        if(source?.identifiedUser && source.row.author===turn.row.author)return {row:{...turn.row,steerId:st.id}};
+        if(!turn || turn.row.role!=='user' || !samePrompt(turn.row.content,st.message))continue;
+        const compactUser=m.compact && m.source?.id===receipt.userMessageId && !turn.row.model;
+        const exactBody=turn.box?.querySelector?.('[data-test="chat-item-content-area__message-body"] [data-chat-thread-id]');
+        const boundBody=exactBody?.getAttribute('data-chat-thread-id')===m.id &&
+          samePrompt(exactBody.querySelector('[data-test="quill-delta-to-html__comment"]')?.innerText,st.message);
+        const authorKey=x=>clean(x).replace(/^New\s*/i,'').replace(/\s+/g,'').toLowerCase();
+        if((turn.identifiedUser && (!expectedAuthor || authorKey(expectedAuthor)===authorKey(turn.row.author))) ||
+           compactUser || (boundBody && origin>=0 && !turn.row.model && !turn.actions?.some(e=>matchesLabel(e,retryLabel))))
+          return {row:{...turn.row,content:st.message,steerId:st.id}};
       }
-    },'Нет новой пользовательской реплики',6500,200);
+      // After Send clears Quill, ClickUp needs a render tick to re-mount Stop.
+      if(Date.now()-clickedAt>9000 && !runGenerating(job,receipt,{}) && turnHasFinalReply(job,receipt,confirmed))
+        return {error:'unconfirmed'};
+    },'Нет новой пользовательской реплики',45000,300);
+    if(observed?.error==='unconfirmed')return {...observed,observation,draftVisible:owned()};
+    return observed;
   }catch{
-    return {error:clicked?'unconfirmed':'Редактор не принял уточнение. Проверьте вкладку.'};
+    let draftVisible=false;
+    try{draftVisible=clicked && owned();}catch{}
+    return clicked ? {error:'unconfirmed',observation,draftVisible} : {error:'Редактор не принял уточнение. Проверьте вкладку.'};
   }finally{
     inserting=false;
     try{if(inserted && !clicked && owned())clearOwnedSteer(input);}catch{}
     for(const e of events)window.removeEventListener(e,intervene,true);
   }
 }
+// Wake v2 is intentionally different from a live steer: never type into a streaming chat.
+let wakeInFlight=false;
+function missionSend(scope){
+  return single(all('button,[role=button]',scope).filter(b=>enabled(b) && !b.parentElement?.closest('button,[role=button]') && steerAction(b)==='send'));
+}
+async function attemptMissionWake(m){
+  const here=()=>{const loc=route();return !!loc && loc.ws===m.workspace && loc.chat===m.conversationId;};
+  if(!here() || typeof m.prompt!=='string' || !m.prompt.trim() || !(m.offerUntil>Date.now()))return {outcome:'wrong_chat'};
+  const events=['keydown','pointerdown','paste','drop','compositionstart','beforeinput','input'];
+  let touched=false,writing=false,input,scope,clicked=false,inserted=false;
+  const intervene=e=>{if(e.isTrusted && !writing)touched=true;};
+  const intact=()=>!touched && here() && input?.isConnected && input===editor() && scope?.isConnected &&
+    scope.contains(input) && document.activeElement===input && !hasExtras(input,scope);
+  const owned=()=>intact() && samePrompt(raw(input),m.prompt);
+  for(const e of events)window.addEventListener(e,intervene,true);
+  try{
+    const until=Math.min(m.offerUntil-3000,Date.now()+10000);
+    let marks,last;
+    do{
+      if(touched)return {outcome:'user_input'};
+      if(!here())return {outcome:'wrong_chat'};
+      if(generating())return {outcome:'busy'};
+      input=editor(); marks=markers(m.workspace); last=marks.at(-1);
+      if(input && last)break;
+      await pause(300);
+    }while(Date.now()<until);
+    if(!input)return {outcome:'no_editor'};
+    if(!last)return {outcome:'no_history'};
+    // Do not append a wake to a still-unanswered question in a partially hydrated tab.
+    const tail=readTurn(marks,marks.length-1,false);
+    if(!tail || tail.row.role!=='assistant' || !terminalReply(tail))return {outcome:'not_ready'};
+    if(input.closest('dialog,[role=dialog],[role=menu],nav,[data-message-id]'))return {outcome:'no_editor'};
+    scope=composerScope(input);
+    if(!scope)return {outcome:'no_editor'};
+    if(!empty(input) || hasExtras(input,scope))return {outcome:'draft'};
+    const stable=()=>{
+      const current=markers(m.workspace).at(-1);
+      return current?.id===last.id && current.thread===last.thread;
+    };
+    const floor=marks.reduce((v,x)=>x.thread===last.thread && BigInt(x.id)>v ? BigInt(x.id):v,BigInt(last.id));
+    const safe=()=>owned() && stable() && !generating() && Date.now()<m.offerUntil;
+    // Only insert into an unchanged empty editor. ClickUp can mount Send only after the input event.
+    writing=true;
+    inserted=insertPrompt(input,m.prompt,()=>intact() && stable() && !generating() && empty(input) && Date.now()<m.offerUntil);
+    writing=false;
+    if(!inserted || !owned())return {outcome:'insert_failed'};
+    await pause(240);
+    const wakeWaitStart=Date.now();
+    let nudgedWakeInput=false;
+    const send=await wait(()=>{
+      if(!safe())return {cancel:true};
+      const btnSend=missionSend(scope);
+      if(btnSend)return btnSend;
+      if(!nudgedWakeInput && Date.now()-wakeWaitStart>=1800){
+        nudgedWakeInput=true;
+        writing=true;
+        try{input.dispatchEvent(new Event('input',{bubbles:true}));}catch{}
+        writing=false;
+      }
+      return null;
+    },'no_send',10000,160).catch(()=>null);
+    if(touched)return {outcome:'user_input'};
+    if(!here())return {outcome:'wrong_chat'};
+    if(generating())return {outcome:'busy'};
+    if(!stable())return {outcome:'history_changed'};
+    if(!safe())return {outcome:'changed'};
+    if(!send || send!==missionSend(scope))return {outcome:'no_send'};
+    const permit=await rpc({type:'cua:wake_arm_v2',workspace:m.workspace,missionId:m.missionId,wakeId:m.wakeId,conversationId:m.conversationId});
+    if(!permit?.ok)return {outcome:'permission_denied'};
+    if(!safe() || send!==missionSend(scope) || !(Date.now()<permit.clickBefore))return {outcome:'changed_after_arm'};
+    clicked=true;
+    send.click();
+    // No second click. An empty editor, a spinner or an assistant quote alone are not a receipt.
+    return await wait(()=>{
+      if(!here())return {outcome:'unconfirmed'};
+      const now=markers(m.workspace);
+      const i=now.findIndex(mark=>mark.thread===last.thread && BigInt(mark.id)>floor);
+      if(i<0)return;
+      const turn=readTurn(now,i,false);
+      if(!turn?.identifiedUser || turn.row.role!=='user' || !samePrompt(turn.row.content,m.prompt))return;
+      const response=now.some((mark,k)=>k>i && mark.thread===last.thread && readTurn(now,k,false)?.row.role==='assistant');
+      return {outcome:generating()||response?'started':'seen',messageId:now[i].id};
+    },'unconfirmed',15000,250);
+  }catch{return {outcome:clicked?'unconfirmed':'handler_error'};}
+  finally{
+    writing=false;
+    try{if(inserted && !clicked && owned())clearOwnedSteer(input);}catch{}
+    for(const e of events)window.removeEventListener(e,intervene,true);
+  }
+}
+
+function lateSteerReceipt(job,receipt,st,watch,confirmed){
+  const p=route();
+  if(p?.ws!==job.workspace || p.chat!==receipt.conversationId || !same(config(),job) ||
+     st.runId!==job.id || st.conversationId!==receipt.conversationId || st.userMessageId!==receipt.userMessageId)return null;
+  const list=markers(job.workspace);
+  const base=list.findIndex(m=>m.thread===receipt.thread && m.id===receipt.userMessageId);
+  if(base<0)return null;
+  const origin=readTurn(list,base,false);
+  const authorKey=x=>clean(x).replace(/^New\s*/i,'').replace(/\s+/g,'').toLowerCase();
+  const author=authorKey(watch.author || origin?.row.author);
+  if(!origin?.identifiedUser || !author || author==='user' || author!==authorKey(origin.row.author))return null;
+  let match=null;
+  for(let i=base+1;i<list.length;i++){
+    const mark=list[i];
+    if(mark.thread!==receipt.thread || BigInt(mark.id)<=BigInt(receipt.userMessageId) || confirmed.has(mark.id))continue;
+    const t=readTurn(list,i,false);
+    if(!t)return null;
+    if(t.row.role==='assistant')continue;
+    // A second or intervening user message is ambiguous. No matching by substring or prefix.
+    if(match || !t.identifiedUser || t.row.role!=='user' || t.row.model || t.row.messageId!==mark.id ||
+        BigInt(mark.id)<=BigInt(watch.floor) || authorKey(t.row.author)!==author ||
+        t.row.content.replace(/\r\n?/g,'\n').trim()!==st.message)return null;
+    match={...t.row,steerId:st.id,lateReceipt:true};
+  }
+  return match;
+}
 function liveSteering(job,receipt){
   const attempted=new Set(), outbox=new Map(), confirmed=new Map();
   let waitingForEditor=null;
+  const late=new Map();
+  const proofFor=row=>({messageId:row.messageId, content:row.content, role:row.role,late:row.lateReceipt===true,
+    conversationId:receipt.conversationId,userMessageId:receipt.userMessageId});
+  function reconcile(){
+    for(const [id,p] of late){
+      if(Date.now()-p.watch.at>600000 || confirmed.size>=99){late.delete(id);continue;}
+      let row;
+      try{row=lateSteerReceipt(job,receipt,p.st,p.watch,confirmed);}catch{continue;}
+      if(!row)continue;
+      confirmed.set(row.messageId,row);late.delete(id);
+      outbox.set(id,{ok:true,proof:proofFor(row)});
+    }
+  }
   async function flush(){
     for(const [steerId,result] of outbox){
       const ack=await rpc({type:'cua:steer_ack',id:job.id,model:job.model,effort:job.effort,steerId,...result}).catch(()=>null);
@@ -503,6 +796,7 @@ function liveSteering(job,receipt){
     }
   }
   async function process(steers){
+    reconcile();
     await flush();
     if(outbox.size || !Array.isArray(steers))return;
     const st=steers.find(x=>x?.runId===job.id && x.conversationId===receipt.conversationId && x.userMessageId===receipt.userMessageId
@@ -518,10 +812,12 @@ function liveSteering(job,receipt){
     }
     waitingForEditor=null;
     if(result.row)confirmed.set(result.row.messageId,result.row);
-    outbox.set(st.id,{ok:!!result.row,error:result.error||null});
+    if(result.error==='unconfirmed' && result.observation && late.size<99)late.set(st.id,{st,watch:result.observation});
+    outbox.set(st.id,{ok:!!result.row,error:result.error||null,draftVisible:!!result.draftVisible,
+      proof:result.row?proofFor(result.row):null});
     await flush(); // After a click, retry only the acknowledgement, never the click.
   }
-  return {process,flush,confirmed};
+  return {process,flush,confirmed,reconcile};
 }
 
 const rpc=message=>chrome.runtime.sendMessage(message);
@@ -538,6 +834,7 @@ async function executeSync(job){
 }
 async function execute(job){
   if(job.kind==='sync')return executeSync(job);
+  assert(!job.observeOnly && job.kind!=='observe' && !job.userMessageId,'Повторная отправка заблокирована');
   let touched=false;
   const intervene=e=>{if(e.isTrusted)touched=true;};
   const events=['keydown','pointerdown','paste','drop','compositionstart'];
@@ -550,8 +847,24 @@ async function execute(job){
   let before, insertedInput=null;
   try {
     await wait(()=>{guard();return editor()&&picker()&&(!job.conversationId||markers(job.workspace).length);},'Нет редактора, модели или истории указанного диалога',45000);
-    await pause(1150);guard();assert(empty(editor()),'Есть черновик или вложение. Ничего не перезаписано.');
-    await selectModel(job);await pause(350);guard();
+    await pause(520);guard();
+    if(!job.conversationId && !empty(editor())){
+      await wait(()=>{guard();const ed=editor();return ed && (empty(ed) || isOwnStaleDraft(ed,job.prevPrompt));},'',3500,250).catch(()=>{});
+      const ed=editor();
+      if(ed && !empty(ed) && isOwnStaleDraft(ed,job.prevPrompt)){
+        ed.focus({preventScroll:true});
+        clearOwnedSteer(ed);
+        await pause(260);
+      }
+    }
+    guard();
+    const initialEditor=editor();
+    if(!empty(initialEditor)){
+      const initialScope=initialEditor && (composerScope(initialEditor)||initialEditor.closest?.('form,[role=form]')||initialEditor.parentElement);
+      const why=!initialEditor?'нет поля':hasExtras(initialEditor,initialScope)?'вложение/контекст':'текст';
+      throw Error(`Есть черновик или вложение (${why}). Ничего не перезаписано.`);
+    }
+    await selectModel(job);await pause(220);guard();
     const input=editor();assert(empty(input)&&same(config(),job),'Редактор, черновик или настройки изменились');
     before=new Set(markers(job.workspace).map(x=>x.id));
     assert(job.conversationId?before.size>0:before.size===0,'История не соответствует адресу чата');
@@ -559,16 +872,33 @@ async function execute(job){
     assert(input===editor() && input.isConnected && empty(input) && same(config(),job),'Перед вводом изменились поле или модель');
     assert(insertPrompt(input,job.prompt),'Редактор не принял текст. Проверьте вкладку.');
     insertedInput=input;
-    await pause(530);guard();
-    const send=button(/^(?:Send|Send message|Отправить|Отправить сообщение)$/i);
+    await pause(300);guard();
+    const scope=composerScope(input);
+    assert(scope,'Не подтверждён редактор этого чата');
+    const sendWaitStart=Date.now();
+    let nudgedSendInput=false;
+    const send=await wait(()=>{
+      guard();assert(input===editor() && samePrompt(raw(input),job.prompt) && !hasExtras(input,scope),'Изменился черновик');
+      const btnSend=missionSend(scope);
+      if(btnSend)return btnSend;
+      if(!nudgedSendInput && Date.now()-sendWaitStart>=1800){
+        nudgedSendInput=true;
+        try{input.dispatchEvent(new Event('input',{bubbles:true}));}catch{}
+      }
+      return null;
+    },'Не появилась безопасная кнопка Send. Проверьте черновик.',12000,160);
+    guard();assert(send===missionSend(scope) && scope.contains(input),'Кнопка отправки изменилась');
     const now=markers(job.workspace);
-    assert(Date.now()-start<18000 && enabled(send)&&input===editor() && samePrompt(raw(input),job.prompt) && same(config(),job) && before.size===now.length && now.every(m=>before.has(m.id)),
+    assert(Date.now()-start<25000 && enabled(send)&&input===editor() && samePrompt(raw(input),job.prompt) && same(config(),job) && before.size===now.length && now.every(m=>before.has(m.id)),
       'Проверка перед отправкой не пройдена. Проверьте черновик вручную.');
     insertedInput=null;
     send.click();
   }catch(e){
     if(insertedInput && insertedInput.isConnected && !touched && samePrompt(raw(insertedInput),job.prompt)){
-      try{insertedInput.focus({preventScroll:true});document.execCommand('selectAll',false);document.execCommand('delete',false);}catch{}
+      const p=route();
+      if(p?.ws===job.workspace && p.chat===job.conversationId && editor()===insertedInput && !hasExtras(insertedInput,insertedInput.closest('form,[role=form]')||insertedInput.parentElement)){
+        try{clearOwnedSteer(insertedInput);}catch{}
+      }
     }
     throw e;
   }finally {for(const e of events)window.removeEventListener(e,intervene,true);}
@@ -596,15 +926,84 @@ function nudgeCheck(m){
   if(!w || m.id!==w.id || m.workspace!==w.workspace || m.conversationId!==w.conversationId || m.userMessageId!==w.userMessageId)return false;
   w.resume();return true;
 }
+// A reconnect gets only a previously confirmed question. No typing, no selectModel, no steer.
+async function observeSubmitted(job){
+  assert(job.observeOnly && job.kind==='observe' && job.thread && /^[1-9]\d{0,31}$/.test(job.userMessageId) &&
+    job.conversationId && !job.prompt && job.until>Date.now(),'Недостаточно данных для безопасного чтения');
+  const receipt={thread:job.thread,conversationId:job.conversationId,userMessageId:job.userMessageId};
+  await wait(()=>{
+    const p=route();assert(p?.ws===job.workspace && p.chat===job.conversationId,'При восстановлении открыт другой чат');
+    return markers(job.workspace).some(m=>m.thread===receipt.thread);
+  },'Не загрузилась исходная ветка при восстановлении',30000);
+  return watchAnswer(job,receipt,new Set());
+}
+
+// Reconnect a virtualized final row to its original question. Pages must overlap;
+// a gap, a conflicting author, a changed route, or a subsequent question refuses the bind.
+async function recheckHistory(job,receipt,confirmed,cursor){
+  const here=()=>{const p=route();return p?.ws===job.workspace && p.chat===receipt.conversationId;};
+  if(!here() || document.hasFocus() || generating() || (cursor.foreign && !confirmed.has(cursor.foreign)))return false;
+  const marks=markers(job.workspace),q=BigInt(receipt.userMessageId);
+  const eligible=m=>m.thread===receipt.thread && BigInt(m.id)>q && !confirmed.has(m.id);
+  const tip=marks.filter(eligible).at(-1);
+  if(!tip || (cursor.latest && !confirmed.has(cursor.latest) && BigInt(cursor.latest)>BigInt(tip.id)))return false;
+  const candidate=readTurn(marks,marks.indexOf(tip),false);
+  if(!candidate || candidate.row.role!=='assistant' || !candidate.row.content || !candidate.row.model ||
+     candidate.row.model.toLowerCase()!==job.model.toLowerCase() || !terminalReply(candidate))return false;
+  const scroller=findScroller(tip.a);
+  if(!scroller)return false;
+  const saved=scroller.scrollTop,seen=new Set();
+  let bound=false,touched=false;
+  const stop=e=>{if(e.isTrusted)touched=true;};
+  const events=['wheel','touchstart','keydown','pointerdown'];
+  for(const e of events)window.addEventListener(e,stop,true);
+  try{
+    for(let count=0;count<10;count++){
+      if(!here() || touched || document.hasFocus() || generating() || !scroller.isConnected)return false;
+      const allNow=markers(job.workspace),part=allNow.filter(m=>m.thread===receipt.thread);
+      if(!part.length || (seen.size && !part.some(m=>seen.has(m.id))))return false;
+      for(const m of part){
+        if(BigInt(m.id)<q)continue;
+        if(BigInt(m.id)>BigInt(tip.id))return false;
+        const turn=readTurn(allNow,allNow.indexOf(m),false);
+        if(!turn)return false;
+        if(m.id===receipt.userMessageId){if(!turn.identifiedUser)return false;bound=true;}
+        else if(confirmed.has(m.id)){
+          if(turn.row.role!=='user' || !samePrompt(turn.row.content,confirmed.get(m.id).content))return false;
+        }else if(turn.row.role!=='assistant' || turn.identifiedUser || (turn.row.model && turn.row.model.toLowerCase()!==job.model.toLowerCase()))return false;
+        seen.add(m.id);
+      }
+      if(bound || scroller.scrollTop<=0)break;
+      scroller.scrollTop=Math.max(0,scroller.scrollTop-Math.max(100,scroller.clientHeight*0.6));
+      await pause(300);
+    }
+  }finally{
+    for(const e of events)window.removeEventListener(e,stop,true);
+    if(!touched && !document.hasFocus() && here() && scroller.isConnected)scroller.scrollTop=saved;
+  }
+  if(!bound || touched || !seen.has(tip.id))return false;
+  await pause(360);
+  if(!here() || generating() || markers(job.workspace).filter(eligible).at(-1)?.id!==tip.id)return false;
+  cursor.bound=tip.id;cursor.latest=tip.id;cursor.model=candidate.row.model;
+  return true;
+}
+
 async function watchAnswer(job,receipt,before){
   const steering=liveSteering(job,receipt), cursor={};
+  if(job.observeOnly){
+    for(const r of job.observations || []){
+      if(r.role==='user' && typeof r.messageId==='string' && /^[1-9]\d{0,31}$/.test(r.messageId) && BigInt(r.messageId)>BigInt(receipt.userMessageId))steering.confirmed.set(r.messageId,r);
+    }
+  }
+  let lastRescan=0,scans=0;
   let last=null,since=0,lastBeat=Date.now(),lastSteerCheck=0,idleSince=0,expandedOnce=false;
   const maxWaitEnd=Date.now()+7*24*60*60*1000;
   let data=null;
   while(Date.now()<maxWaitEnd){
     const gen=runGenerating(job,receipt,cursor);
+    steering.reconcile();
     const cur=answerFor(job,receipt,before,steering.confirmed,cursor,gen);
-    if(cur && !expandedOnce && cur.lastBox){
+    if(!job.observeOnly && cur && !expandedOnce && cur.lastBox){
       expandedOnce=true;
       if(tryExpandReasoning(cur.lastBox)){await pause(260);last=null;continue;}
     }
@@ -613,26 +1012,31 @@ async function watchAnswer(job,receipt,before){
     }else{
       last=cur;since=Date.now();
     }
-    if(gen){idleSince=0;}
+    if(gen || cur){idleSince=0;}
     else if(!cur){
       if(!idleSince)idleSince=Date.now();
-      else if(Date.now()-idleSince>600000)throw Error(`За 10 минут не удалось подтвердить ответ: ${cursor.missing}. Проверьте чат.`);
+      const idle=Date.now()-idleSince;
+      if(idle>=8000 && scans<3 && (!lastRescan || Date.now()-lastRescan>=30000)){
+        lastRescan=Date.now();scans++;
+        if(await recheckHistory(job,receipt,steering.confirmed,cursor).catch(()=>false)){last=null;continue;}
+      }
+      if(idle>=(job.observeOnly?90000:180000))throw Error(`Финал не подтверждён: ${cursor.missing}. Сверок: ${scans}. Режим: ${job.observeOnly?'восстановление':'наблюдение'}. Отправка не повторялась.`);
     }
     const heartbeat=Date.now()-lastBeat>=45000;
-    if(heartbeat || Date.now()-lastSteerCheck>=1800){
+    if(heartbeat || (!job.observeOnly && Date.now()-lastSteerCheck>=1800)){
       lastSteerCheck=Date.now();
       if(heartbeat)lastBeat=lastSteerCheck;
       const type=heartbeat?'cua:heartbeat':'cua:poll_steer';
       const res=await rpc({type,id:job.id,model:job.model,effort:job.effort,generating:gen}).catch(()=>null);
       if(res?.active===false)throw Error(res.error||'Запуск больше не активен в мосте');
-      await steering.process(res?.ok && gen ? res.steers : []);
+      if(!job.observeOnly)await steering.process(res?.ok && gen ? res.steers : []);
     }
     await waitForCheck(job,receipt);
   }
   assert(data,'Нет подтверждённого конца нового ответа за 7 дней. Проверьте чат перед повтором.');
   await steering.flush();
   const end=route();
-  assert(end?.ws===job.workspace && end.chat===receipt.conversationId && same(config(),job),'До конца ответа изменились чат, модель или effort');
+  assert(end?.ws===job.workspace && end.chat===receipt.conversationId && (same(config(),job) || (job.observeOnly && cursor.model?.toLowerCase()===job.model.toLowerCase())),'До конца ответа изменились чат, модель или effort');
   return step(job,'done',{...receipt,answer:data.answer,answerMessageId:data.answerMessageId,reasoning:data.reasoning,messagesAfter:data.messagesAfter});
 }
 
@@ -825,6 +1229,7 @@ ${JSON.stringify({platform:'clickup',workspace:ws,agents,roles,pinnedMemories:me
     const q=clean(search.value).toLowerCase();
     const key=[roster?.rev,info.connection,tab,selected,detailMode,page,filter,q].join('|');if(!force && key===lastKey)return;lastKey=key;
     const total=roster?.total??0;heading.textContent=roster?'Агенты · '+total:'Агенты';
+    meta.replaceChildren(bridgeLine);
     const mis=roster?.activeMission||null;
     launcher.replaceChildren(el('span','dot '+(problems?'warn':(working||mis)?'live':'good')),`Агенты ${total}`+(working?' · '+working+' в работе':'')+(mis?' · миссия':''));
     footer.replaceChildren(btn('Для главного',()=>copy(brief()),'copy','main'),btn('Запуск моста',()=>copy('node agent.cjs serve'),'copy','textbtn'));
@@ -834,9 +1239,17 @@ ${JSON.stringify({platform:'clickup',workspace:ws,agents,roles,pinnedMemories:me
       btn('Память',()=>{tab='memory';selected=null;draw(true);},'',tab==='memory'?'selected':'')
     );
     if(mis && !selected){
-      const stopBtn=btn('Стоп миссии',async()=>{try{await rpc({type:'cua:mission_stop',reason:'Остановлено кнопкой в панели'});toast('Миссия остановлена');}catch(e){toast(String(e?.message||e));}},'power','textbtn');
+      const stopBtn=btn('Стоп миссии',async()=>{try{await rpc({type:'cua:mission_stop',missionId:mis.id,reason:'Остановлено кнопкой в панели'});toast('Миссия остановлена');}catch(e){toast(String(e?.message||e));}},'power','textbtn');
       stopBtn.style.color='var(--bad)';
-      meta.append(group('note row',el('span','small grow',`Миссия ${mis.state}: цикл ${mis.turnsUsed}/${mis.maxTurns}`),stopBtn));
+      const phase={waiting:'ожидание',offered:'ищу вкладку',armed:'ожидаю квитанцию',await_tick:'сообщение видно, жду tick',
+        review:'нужна проверка',busy:'чат занят',draft:'есть черновик',retry:'повтор до клика',client_old:'обновите расширение',off:'авторежим выключен'};
+      const why={no_send:'нет безопасной кнопки Send',user_input:'ввод пользователя',unconfirmed:'клик без подтверждения',
+        ack_timeout:'нет квитанции',no_tick:'нет отметки прогресса',wrong_chat:'сменился чат',ambiguous_tabs:'несколько вкладок',
+        legacy_review:'нужен первый tick после обновления',no_history:'не подтверждена история',no_editor:'нет редактора'};
+      const infoLine=[`Миссия ${mis.state}: ${mis.turnsUsed}/${mis.maxTurns}`, phase[mis.wakeState],why[mis.wakeReason] || mis.wakeReason,
+        mis.lastTickAt && 'tick: '+shortDate(mis.lastTickAt), mis.controllerDiffers && 'контроллер в другом чате',
+        mis.nextWakeAt && 'проверка: '+shortDate(mis.nextWakeAt)].filter(Boolean).join(' · ');
+      meta.append(group('note row',el('span','small grow',infoLine),stopBtn));
     }
     if(tab==='roles'){find.hidden=false;filters.hidden=true;drawRoles(q);return;}
     if(tab==='memory'){find.hidden=false;filters.hidden=true;drawMemories(q);return;}
@@ -858,10 +1271,11 @@ ${JSON.stringify({platform:'clickup',workspace:ws,agents,roles,pinnedMemories:me
       list.append(empty);
     }
   }
+  const bridgeLine=el('span','small');
   function update(next,cfg){
     info=next;if(next.roster)roster=next.roster;
     const shownCfg=cfg||next.savedConfig||null;
-    meta.textContent=next.connection==='online'?'Мост v3 · '+(shownCfg?[shownCfg.model,shownCfg.effort].join(' · '):'проверьте модель и effort'):
+    bridgeLine.textContent=next.connection==='online'?'Мост v3 · '+(shownCfg?[shownCfg.model,shownCfg.effort].join(' · '):'проверьте модель и effort'):
       next.connection==='error'?next.error:roster?'Локальный снимок · '+shortDate(roster.asOf):'Ожидание моста';
     meta.className='meta'+(next.connection==='error'||!shownCfg?' warn':'');stamp();draw();
   }
@@ -886,7 +1300,10 @@ async function tick(){
       if(!panel)panel=makePanel(r);panel.update(r,cfg);next=r.connection==='online'?2200:4200;
     } else {
       dismiss();
-      if(r?.mode==='job'){
+      if(r?.mode==='observe'){
+        try{const ack=await observeSubmitted(r.job);if(ack?.pending)next=4400;}
+        catch(e){await rpc({type:'cua:fail',id:r.job.id,error:String(e?.message||e)}).catch(()=>null);}
+      }else if(r?.mode==='job'){
         try {const ack=await execute(r.job);if(ack?.pending)next=4400;}
         catch(e){const ack=await rpc({type:'cua:fail',id:r.job.id,error:String(e?.message||e)}).catch(()=>null);if(ack?.pending)next=4400;}
       }else if(r?.mode==='pending')next=4400;
@@ -898,23 +1315,13 @@ if(typeof window!=='undefined'){
   chrome.runtime.onMessage.addListener((m,s,reply)=>{
     if(s.id!==chrome.runtime.id)return;
     if(m?.type==='cua:check_run'){reply(nudgeCheck(m));return;}
-    if(m?.type==='cua:probe'){try{reply(inspect());}catch{reply(null);}}
+    if(m?.type==='cua:probe'){try{reply(inspect(m.prevPrompt||null));}catch{reply(null);}}
     if(m?.type==='cua:wake'){reply(true);schedule();}
-    if(m?.type==='cua:wake_send'){
-      try{
-        const loc=route();
-        if(!loc || loc.ws!==m.workspace || loc.chat!==m.conversationId || generating()){reply({sent:false});return;}
-        const inp=editor();
-        const sendBtn=button(/^(?:Send|Send message|Отправить|Отправить сообщение)$/i);
-        if(!inp || !empty(inp) || !enabled(sendBtn)){reply({sent:false});return;}
-        if(!insertPrompt(inp,m.prompt)){reply({sent:false});return;}
-        setTimeout(()=>{
-          const b2=button(/^(?:Send|Send message|Отправить|Отправить сообщение)$/i);
-          if(!generating() && enabled(b2) && samePrompt(raw(inp),m.prompt)){b2.click();reply({sent:true});}
-          else reply({sent:false});
-        },260);
-        return true;
-      }catch{reply({sent:false});}
+    if(m?.type==='cua:mission_wake_v2'){
+      if(wakeInFlight){reply({outcome:'busy'});return;}
+      wakeInFlight=true;
+      attemptMissionWake(m).then(reply,()=>reply({outcome:'handler_error'})).finally(()=>{wakeInFlight=false;});
+      return true;
     }
   });
   window.addEventListener('pageshow',e=>{if(e.persisted)schedule();});

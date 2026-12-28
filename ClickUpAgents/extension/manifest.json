@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ClickUp Agents — Ноут",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "permissions": [
     "storage",
     "alarms",

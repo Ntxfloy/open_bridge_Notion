@@ -520,11 +520,38 @@ impl InboxWait {
             Some(v) => v.as_bool().context("peek must be a boolean")?,
             None => false,
         };
-        Ok(Self {
-            total,
-            slice,
-            spec: json!({ "watch": watch, "ack": !peek }),
-        })
+        let mut spec = json!({"watch": watch, "ack": !peek});
+        if let Some(ids) = args.get("ack_ids") {
+            let ids = ids.as_array().context("ack_ids must be an array")?;
+            ensure!(
+                !peek
+                    && (1..=100).contains(&ids.len())
+                    && ids
+                        .iter()
+                        .all(|id| id.as_str().is_some_and(|s| s.starts_with("evt_"))),
+                "ack_ids requires 1..100 IDs and peek=false"
+            );
+            spec["ack_ids"] = json!(ids);
+        }
+        if let Some(v) = args.get("watch_only") {
+            let only = v.as_bool().context("watch_only must be a boolean")?;
+            ensure!(!only || !watch.is_empty(), "watch_only requires watch");
+            spec["watch_only"] = json!(only);
+        }
+        if let Some(v) = args.get("since_seq") {
+            let seq = v
+                .as_u64()
+                .filter(|x| *x <= 9_007_199_254_740_991)
+                .context("invalid since_seq")?;
+            spec["since_seq"] = json!(seq);
+        }
+        for field in ["mission_id", "since_timestamp"] {
+            if args.get(field).is_some() {
+                spec[field] =
+                    json!(non_empty_str(args, field).with_context(|| format!("missing {field}"))?);
+            }
+        }
+        Ok(Self { total, slice, spec })
     }
 
     fn interval(&self) -> u64 {
@@ -549,6 +576,11 @@ impl InboxWait {
                 "workspace": ws, "timeout_sec": remaining, "slice_sec": self.slice,
                 "watch": self.spec["watch"], "peek": self.spec["ack"] == false,
             });
+            for key in ["mission_id", "watch_only", "since_seq", "since_timestamp"] {
+                if let Some(v) = self.spec.get(key) {
+                    res["next_call"][key] = v.clone();
+                }
+            }
         }
         res
     }
@@ -580,6 +612,12 @@ fn sleep_wait_inbox(
         };
         let res = run_agent_cli(script, &cmd, Some(&wait.spec), cli_timeout, true)?;
         ensure!(res.is_object(), "invalid inbox response");
+        if wait.spec.get("ack_ids").is_some() {
+            // Selective ACK is a single explicit operation, not a polling loop.
+            let mut ack = wait.finish(ws, res, started.elapsed().as_secs(), Some("ack"));
+            ack["woke"] = json!(false);
+            return Ok(ack);
+        }
         let reason = inbox_wake_reason(&res);
         let left = deadline.saturating_duration_since(Instant::now());
         if reason.is_some() || left.is_zero() {
@@ -672,6 +710,11 @@ pub fn handle_with_cancel(
             let message = req(a, "message")?;
             let mut spec = Map::new();
             spec.insert("message".into(), json!(message));
+            for key in ["run_id", "mission_id"] {
+                if let Some(v) = non_empty_str(a, key) {
+                    spec.insert(key.into(), json!(v));
+                }
+            }
             if let Some(ag) = non_empty_str(a, "agent") {
                 spec.insert("agent".into(), json!(ag));
             }
@@ -708,6 +751,18 @@ pub fn handle_with_cancel(
                     let goal = req(a, "goal")?;
                     let mut spec = Map::new();
                     spec.insert("goal".into(), json!(goal));
+                    if a.get("max_minutes").is_some() {
+                        ensure!(
+                            a.get("max_hours").is_none(),
+                            "choose max_minutes or max_hours"
+                        );
+                        let minutes = num(a, "max_minutes", 480, 10080)?;
+                        ensure!(minutes >= 6, "max_minutes must be 6..10080");
+                        spec.insert("maxMinutes".into(), json!(minutes));
+                    }
+                    if a.get("min_minutes").is_some() {
+                        spec.insert("minMinutes".into(), json!(num(a, "min_minutes", 0, 10079)?));
+                    }
                     if a.get("max_hours").is_some() {
                         spec.insert("maxHours".into(), json!(num(a, "max_hours", 8, 168)?));
                     }
@@ -736,6 +791,10 @@ pub fn handle_with_cancel(
                 }
                 "status" | "tick" | "complete" | "stop" | "pause" | "resume" => {
                     let mut args = vec![ws, "mission".to_owned(), action.to_owned()];
+                    if let Some(id) = non_empty_str(a, "mission_id") {
+                        args.push("--mission-id".to_owned());
+                        args.push(id.to_owned());
+                    }
                     if let Some(note) = non_empty_str(a, "note") {
                         args.push(note.to_owned());
                     }
@@ -756,6 +815,57 @@ pub fn handle_with_cancel(
             }
             run_agent_cli(&script, &args, None, DEFAULT_CLI_TIMEOUT, true)
         }
+        "clickup_close_agent"
+        | "clickup_reopen_agent"
+        | "clickup_list_tabs"
+        | "clickup_spawn_batch"
+        | "clickup_wait_all"
+        | "clickup_delegate"
+        | "clickup_handoff"
+        | "clickup_preflight"
+        | "clickup_recover"
+        | "clickup_diagnostics"
+        | "clickup_budget"
+        | "clickup_pipeline" => {
+            let op = name.trim_start_matches("clickup_");
+            if matches!(
+                op,
+                "spawn_batch" | "delegate" | "handoff" | "close_agent" | "reopen_agent" | "recover"
+            ) || (op == "pipeline" && a.get("pipeline_id").is_none())
+            {
+                let started = ensure_bridge(&script)?;
+                check_extension_ready(&script, &ws, started, false)?;
+            }
+            let args = vec![ws, "dispatch".into(), op.into()];
+            let total = if op == "wait_all" {
+                num(a, "timeout_sec", 45, 600)? as u64
+            } else {
+                0
+            };
+            let start = Instant::now();
+            let mut last = start;
+            loop {
+                ensure!(
+                    !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                    "wait cancelled"
+                );
+                let out = run_agent_cli(&script, &args, Some(a), DEFAULT_CLI_TIMEOUT, true)?;
+                if total == 0 || out["done"] == true || start.elapsed().as_secs() >= total {
+                    return Ok(out);
+                }
+                if let Some(cb) = progress_cb
+                    && last.elapsed().as_secs() >= 10
+                {
+                    cb(
+                        start.elapsed().as_secs(),
+                        total,
+                        "waiting for ClickUp agents",
+                    );
+                    last = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(900));
+            }
+        }
         "clickup_spawn_agent" => {
             let agent_name = req(a, "name")?;
             let prompt = req(a, "prompt")?;
@@ -765,6 +875,9 @@ pub fn handle_with_cancel(
             let started = ensure_bridge(&script)?;
             check_extension_ready(&script, &ws, started, force)?;
             let mut item = Map::new();
+            if let Some(v) = a.get("auto_close") {
+                item.insert("auto_close".into(), v.clone());
+            }
             item.insert("name".into(), json!(agent_name));
             item.insert("prompt".into(), json!(prompt));
             if let Some(role) = non_empty_str(a, "role") {
@@ -805,6 +918,9 @@ pub fn handle_with_cancel(
             let started = ensure_bridge(&script)?;
             check_extension_ready(&script, &ws, started, force)?;
             let mut item = Map::new();
+            if let Some(v) = a.get("auto_close") {
+                item.insert("auto_close".into(), v.clone());
+            }
             item.insert("agent".into(), json!(target));
             item.insert("prompt".into(), json!(prompt));
             if let Some(key) = non_empty_str(a, "key") {
@@ -850,6 +966,9 @@ pub fn handle_with_cancel(
                 false
             };
             let mut spec = Map::new();
+            if let Some(v) = a.get("auto_close") {
+                spec.insert("auto_close".into(), v.clone());
+            }
             spec.insert("agent".into(), json!(target));
             if let Some(n) = non_empty_str(a, "name") {
                 spec.insert("name".into(), json!(n));
@@ -1200,6 +1319,19 @@ pub fn handle_with_cancel(
 #[cfg(test)]
 mod sleep_tests {
     use super::*;
+
+    #[test]
+    fn mission_watch_survives_slices() -> Result<()> {
+        let args = json!({"timeout_sec":70,"slice_sec":25,"peek":true,"watch":["r_foo"],
+            "mission_id":"mis_abc","watch_only":true,"since_seq":30,"since_timestamp":"2026-12-25T16:00:00Z"});
+        let wait = InboxWait::parse(&args)?;
+        let out = wait.finish("123", json!({"events":[],"watchedDone":[]}), 25, None);
+        assert_eq!(out["next_call"]["timeout_sec"], 45);
+        assert_eq!(InboxWait::parse(&out["next_call"])?.spec, wait.spec);
+        assert!(InboxWait::parse(&json!({"watch_only":true})).is_err());
+        assert!(InboxWait::parse(&json!({"peek":true,"ack_ids":["evt_a"]})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn wake_priority_keeps_every_event_and_watch() -> Result<()> {

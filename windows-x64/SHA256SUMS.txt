@@ -1,1 +1,1 @@
-068538a596dcc2031b8db10038569ec750a78d52f8e017198d7d5e268bdee5a3  OpenNotionBridge-Rust.exe
+d5886959f81a12b85029e410e9e903ceeadfca11458fb78ecc5b861ce125d8bf  OpenNotionBridge-Rust.exe

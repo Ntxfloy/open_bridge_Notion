@@ -6,7 +6,7 @@ importScripts('pair.js');
 const session = chrome.storage.session;
 const trusted = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).then(() => chrome.storage.local, () => session);
 const PROTO = 3;
-const EXT_VER = '0.5.1';
+const EXT_VER = chrome.runtime?.getManifest?.().version || '0.6.0';
 const ALARM_NAME = 'cua:sw_poll';
 const defaultTitle = 'ClickUp Agents · включить/отключить фоновый приём';
 chrome.action.setTitle({ title: defaultTitle }).catch(() => { });
@@ -50,7 +50,7 @@ async function post(op, data) {
   } catch { throw Object.assign(new Error('Нет соединения с локальным мостом'), { temporary: true }); }
   let body;
   try { body = await r.json(); } catch { throw Object.assign(new Error('Неверный ответ локального моста'), { temporary: true }); }
-  if (!r.ok || !body.ok) throw Object.assign(new Error(body.error || 'Запрос не принят мостом'), { temporary: r.status >= 500 });
+  if (!r.ok || !body.ok) throw Object.assign(new Error(body.error || 'Запрос не принят мостом'), { temporary: r.status>=500 || ([405,408,429].includes(r.status) && ['started','done','synced','heartbeat','fail','wake-ack','steer-ack'].includes(op)) });
   return body;
 }
 
@@ -86,11 +86,11 @@ async function setGlobalBadge(text, color, tip = defaultTitle) {
 }
 
 function wake(tab) { chrome.tabs.sendMessage(tab, { type: 'cua:wake' }, { frameId: 0 }).catch(() => { }); }
-async function probe(tab) {
+async function probe(tab, prevPrompt = null) {
   let timeout;
   try {
     return await Promise.race([
-      chrome.tabs.sendMessage(tab, { type: 'cua:probe' }, { frameId: 0 }),
+      chrome.tabs.sendMessage(tab, { type: 'cua:probe', prevPrompt }, { frameId: 0 }),
       new Promise((_, reject) => { timeout = setTimeout(() => reject(Error('Нет ответа от вкладки')), 2400); }),
     ]);
   } finally { clearTimeout(timeout); }
@@ -197,6 +197,9 @@ async function flush(j) {
     await cache(j.workspace, r.roster);
     await session.remove(key);
     if ((j.createdForSync || j.cleanupBlankTab) && j.tab != null) { chrome.tabs.remove(j.tab).catch(() => { }); }
+    if (j.op === 'done' && j.autoClose && r.state === 'completed') {
+      await safeClose(j, true).catch(e=>console.warn('auto_close', cleanError(e)));
+    }
     return { ok: true, state: r.state };
   } catch (e) {
     if (!e.temporary && (j.op === 'done' || j.op === 'synced')) {
@@ -214,23 +217,92 @@ async function flush(j) {
 }
 
 async function finish(j, op, payload) {
-  const key = j.key || jobKey(j.tab);
+  const key = j.key || (op === 'closed' ? failKey(j.id) : jobKey(j.tab));
+  if (op === 'closed' && j.tab != null) await session.remove(jobKey(j.tab));
   const cleanupBlankTab = op === 'fail'
     && !!(j.createdByExt && !j.conversationId && (j.phase === 'opening' || j.phase === 'preparing'))
     && !/черновик/i.test(String(payload?.error || ''));
-  const item = { ...base(j), key, tab: j.tab, createdForSync: !!j.createdForSync, cleanupBlankTab, phase: 'outbox', op, payload, again: 0, discardAt: Date.now() + 1200000 };
+  const item = { ...base(j), key, tab: j.tab, session:j.session, conversationId:j.conversationId, autoClose:j.autoClose && j.createdByExt, createdForSync: !!j.createdForSync, cleanupBlankTab, phase: 'outbox', op, payload, again: 0, discardAt: Date.now() + 1200000 };
   await putSession(key, item);
   return flush(item);
 }
 const fail = (j, e) => finish(j, 'fail', { error: cleanError(e) });
 
+// A submitted run may only resume observation. The page never receives its lease or prompt.
+function observedRun(j) {
+  return j?.kind==='send' && j.phase==='running' && valid(j.workspace) && valid(j.conversationId) &&
+    valid(j.userMessageId) && j.conversationId!==j.admin && typeof j.thread==='string' && j.thread.length>0 && j.thread.length<=500;
+}
+function observerFor(j, tab, doc) {
+  const observer={...j,tab,doc,observeOnly:true,reopens:(j.reopens||0)+1,nextCheckAt:0};
+  delete observer.prompt; delete observer.key; delete observer.createdForSync; delete observer.cleanupBlankTab;
+  return observer;
+}
+async function enqueueObserver(j) {
+  const key='observe:'+j.id;
+  const saved={...j,key,tab:null,doc:null,again:Date.now()+2000,observeOnly:true};
+  delete saved.prompt;
+  await putSession(key,saved);
+  await session.remove(jobKey(j.tab));
+  scheduleSwPoll(2100);
+}
+async function tryObserver(key,j) {
+  if (!observedRun(j) || Date.now()>=j.until) return fail(j,'Ожидание восстановления истекло. Поручение не повторялось.');
+  const ctrl=await getController();
+  if (!ctrl?.enabled || ctrl.session!==j.session || ctrl.ws!==j.workspace || ctrl.adminChat===j.conversationId) {
+    return fail(j,'Контроллер сменился. Повторная отправка заблокирована.');
+  }
+  const hold=await getSession('capacity:'+j.workspace);
+  if (hold?.holdNew && Date.now()-hold.at<30000) return;
+  const retry=()=>putSession(key,{...j,again:Date.now()+5000});
+  try {
+    // Validate the original lease before opening anything. A passive read never renews a lease.
+    const ack=await post('heartbeat',{...base(j),generating:false});
+    if (!ack?.active) {await session.remove(key);return;}
+    const peers=await related(j.workspace,j.conversationId);
+    if (peers.length>1) return fail(j,'У диалога несколько вкладок. Откройте историю для сверки.');
+    let tab=peers[0];
+    if (tab) {
+      const other=await getSession(jobKey(tab.id));
+      if (other?.id===j.id) {await session.remove(key);return;}
+      if (other || tab.pinned || tab.pendingUrl || tab.discarded) return retry();
+    } else {
+      tab=await createChildTab(ctrl,`https://app.clickup.com/${j.workspace}/ai/brain?conversationId=${j.conversationId}`);
+    }
+    const observer={...observerFor(j,tab.id,null),createdByExt:!peers.length,attachBy:Math.min(j.until,Date.now()+60000)};
+    await session.set({[jobKey(tab.id)]:observer,[ownKey(tab.id)]:{ws:j.workspace,chat:j.conversationId,agent:j.agentId}});
+    await session.remove(key);wake(tab.id);
+  } catch (err) {
+    if (err?.temporary) return retry();
+    return fail(j,'Не удалось восстановить наблюдение: '+cleanError(err));
+  }
+}
+function observerPayload(j) {
+  return {mode:'observe',job:{id:j.id,workspace:j.workspace,conversationId:j.conversationId,
+    model:j.model,effort:j.effort,observeOnly:true,kind:'observe',userMessageId:j.userMessageId,
+    thread:j.thread,observations:j.observations||[],until:j.until}};
+}
+
 async function sweepJobs() {
   const now = Date.now();
   let retried = false;
   for (const [k, j] of Object.entries(await session.get(null))) {
+    if (k.startsWith('observe:')) {
+      if (j.phase==='outbox') { if (!retried && j.again<=now) {await flush({...j,key:k});retried=true;} }
+      else if (!retried && j.again<=now) {await tryObserver(k,j);retried=true;}
+      continue;
+    }
+    if (k.startsWith('wakeReceipt:')) {
+      if (!retried && j.again <= now) { await flushWakeReceipt(k, j); retried = true; }
+      continue;
+    }
     if (!k.startsWith('job:') && !k.startsWith('fail:')) continue;
     if (j.phase === 'outbox') {
       if (!retried && j.again <= now) { await flush({ ...j, key: k }); retried = true; }
+      continue;
+    }
+    if (j.observeOnly && !j.doc && j.phase==='running' && j.attachBy && now>=j.attachBy) {
+      await fail(j,'Наблюдатель не загрузился за минуту. Поручение не повторено, проверьте сохранённый чат.');
       continue;
     }
     if (j.until <= now) {
@@ -274,51 +346,144 @@ async function createChildTab(ctrl, url) {
   return chrome.tabs.create(opts);
 }
 
-async function dispatchWake(ctrl, job) {
+// Only this map can authorize a pre-click RPC. No tabs or jobs are recovered by clicking again.
+const wakeFlights = new Map();
+const wakeAddress = j => ({workspace:j.workspace, missionId:j.missionId, wakeId:j.id, conversationId:j.conversationId});
+async function flushWakeReceipt(key, item) {
+  if (Date.now() >= item.expires) { await session.remove(key); return; }
   try {
-    ensure(job.workspace === ctrl.ws && valid(job.conversationId), 'Неверный адрес пробуждения миссии');
-    const peers = await related(job.workspace, job.conversationId);
-    let target = peers[0] || null;
-    if (!target) {
-      const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
-      target = await createChildTab(ctrl, url);
-      await new Promise(resolve => setTimeout(resolve, 1800));
-    }
-    const resp = await chrome.tabs.sendMessage(target.id, {
-      type: 'cua:wake_send',
-      workspace: job.workspace,
-      conversationId: job.conversationId,
-      prompt: job.prompt,
-      missionId: job.missionId,
-    }, { frameId: 0 }).catch(() => null);
-    await post('wake-ack', {
-      workspace: job.workspace,
-      missionId: job.missionId,
-      ok: !!resp?.sent,
-      skipped: !resp?.sent,
-    }).catch(() => { });
-  } catch {
-    await post('wake-ack', {
-      workspace: job.workspace,
-      missionId: job.missionId,
-      ok: false,
-      skipped: true,
-    }).catch(() => { });
+    await post('wake-ack', item.body);
+  } catch (e) {
+    if (e.temporary) { await putSession(key, {...item, again:Date.now()+3500}); return; }
   }
+  await session.remove(key);
+}
+async function armWakeFromTab(m, s, loc) {
+  const f = wakeFlights.get(m.wakeId);
+  if (!f || f.requested || f.tab !== s.tab.id || !s.documentId) return {ok:false};
+  const j = f.job;
+  const senderOrigin = (() => { try { return new URL(s.url).origin; } catch { return ''; } })();
+  // In ClickUp's Angular SPA, history.pushState updates tab.url (loc) while sender.url may stay at the pre-pushState route.
+  if (!matches(loc, j.workspace, j.conversationId) || senderOrigin !== 'https://app.clickup.com'
+      || m.conversationId !== j.conversationId || m.workspace !== j.workspace || m.missionId !== j.missionId) return {ok:false};
+  const c = await getController();
+  if (!c?.enabled || c.ws !== j.workspace || c.session !== f.session || Date.now() >= j.offerUntil) return {ok:false};
+  const peers = await related(j.workspace, j.conversationId);
+  if (peers.length !== 1 || peers[0].id !== f.tab || peers[0].pendingUrl || wakeFlights.get(j.id) !== f) return {ok:false};
+  f.requested = true;
+  const grant = await post('wake-arm', wakeAddress(j));
+  // Don't expose the bridge's pairing data or other jobs to the content script.
+  if (grant.accepted !== true || grant.phase !== 'armed' || !(grant.clickBefore > Date.now())) return {ok:false};
+  return {ok:true, clickBefore:grant.clickBefore};
+}
+async function deliverWake(ctrl, job) {
+  if (job.workspace !== ctrl.ws || !valid(job.conversationId) || typeof job.id !== 'string' ||
+      !job.id.startsWith('wake_') || !(job.offerUntil > Date.now())) return {outcome:'wrong_chat'};
+  const peers = await related(job.workspace, job.conversationId);
+  if (peers.length > 1) return {outcome:'ambiguous_tabs'};
+  const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
+  const tab = peers[0] || await createChildTab(ctrl, url);
+  if (await getSession(jobKey(tab.id)) || await getSession(ownKey(tab.id))) return {outcome:'unsafe_tab'};
+  const readyBy = Math.min(job.offerUntil - 4000, Date.now()+15000);
+  let ready = false;
+  while (Date.now() < readyBy) {
+    const t = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!t || t.discarded) return {outcome:'not_ready'};
+    if (!t.pendingUrl && matches(locationOf(t.url),job.workspace,job.conversationId)) {
+      const p = await probe(tab.id).catch(() => null);
+      if (matches(p,job.workspace,job.conversationId)) {
+        if (p.busy) return {outcome:'busy'};
+        ready = true; break;
+      }
+    } else if (!t.pendingUrl && t.status === 'complete' && t.url && t.url !== 'about:blank') {
+      return {outcome:'wrong_chat'};
+    }
+    await new Promise(resolve => setTimeout(resolve,350));
+  }
+  if (!ready) return {outcome:'not_ready'};
+  const c = await getController();
+  if (!c?.enabled || c.session !== ctrl.session || c.ws !== job.workspace) return {outcome:'disabled'};
+  let timer;
+  const flight = {job, tab:tab.id, session:ctrl.session, requested:false};
+  wakeFlights.set(job.id, flight);
+  try {
+    const reply = await Promise.race([
+      chrome.tabs.sendMessage(tab.id, {type:'cua:mission_wake_v2',...wakeAddress(job),
+        prompt:job.prompt,offerUntil:job.offerUntil}, {frameId:0}).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => resolve({outcome:'worker_timeout'}),45000); })
+    ]);
+    return reply || {outcome:'content_missing'};
+  } finally { clearTimeout(timer); wakeFlights.delete(job.id); }
+}
+async function dispatchWake(ctrl, job) {
+  const r = await deliverWake(ctrl, job).catch(() => ({outcome:'tab_error'}));
+  const key = 'wakeReceipt:'+job.id;
+  const item = {body:{...wakeAddress(job), outcome:r.outcome, messageId:valid(r.messageId)?r.messageId:null},
+    again:Date.now()+3500, expires:Date.now()+120000};
+  // Retain only a small receipt; never enqueue the text or the DOM click.
+  try { await putSession(key, item); } catch { /* the ledger stays armed if neither channel works */ }
+  await flushWakeReceipt(key,item);
+}
+
+async function safeClose(j, auto) {
+  const ctrl = await getController();
+  ensure(ctrl?.enabled && ctrl.session === j.session && ctrl.ws === j.workspace &&
+    ctrl.adminTabId !== j.tab && ctrl.adminChat !== j.conversationId && j.admin !== j.conversationId,
+    'Главный чат или контроллер изменился');
+  const p = await probe(j.tab);
+  const tab = await chrome.tabs.get(j.tab);
+  ensure(!tab.pinned && !tab.pendingUrl && !tab.discarded && (!auto || !tab.active) &&
+    matches(locationOf(tab.url), j.workspace, j.conversationId) && matches(p, j.workspace, j.conversationId) &&
+    p.editor && p.empty && !p.busy, 'Вкладка защищена, занята, содержит черновик или сменила адрес');
+  await chrome.tabs.remove(j.tab);
+}
+
+async function dispatcherSnapshot(ctrl) {
+  const tabs = [];
+  let main = null;
+  for (const t of await chrome.tabs.query({url:'https://app.clickup.com/*'})) {
+    const loc = locationOf(t.pendingUrl || t.url);
+    if (!loc || loc.ws !== ctrl.ws || !loc.chat) continue;
+    if (loc.chat === ctrl.adminChat) {
+      if (!main || t.id === ctrl.adminTabId) {
+        const p = await probe(t.id).catch(()=>null);
+        if (matches(p, ctrl.ws, loc.chat)) main = {chat:p.chat, editor:p.editor, empty:p.empty, busy:p.busy, config:p.config};
+      }
+    } else tabs.push({conversationId:loc.chat, tabId:t.id, pinned:t.pinned, active:t.active, discarded:t.discarded});
+  }
+  const tracking = Object.entries(await session.get(null)).filter(([k,v]) =>
+    (k.startsWith('observe:') || k === jobKey(v?.tab)) && v?.workspace === ctrl.ws).map(([,v])=>v.id);
+  return {main, tabs, tracking};
 }
 
 async function dispatch(ctrl, job) {
-  if (job.kind === 'wake') return dispatchWake(ctrl, job);
+  if (job.kind === 'wake') {
+    ensure(job.wakeProtocol === 2, 'Установите соответствующий мост с wake v2. Ничего не отправлено.');
+    // Do not hold serial() while a content script asks this same worker for a permit.
+    void dispatchWake(ctrl, job).catch(() => setGlobalBadge('!', '#B74D17', 'Проверьте миссию и главный чат'));
+    return;
+  }
   try {
-    const isSync = job.kind === 'sync';
+    const closing = job.kind === 'close';
+    const isSync = job.kind === 'sync' || closing;
+    ensure(isSync || job.kind === 'send', 'Неизвестный тип поручения');
     ensure(job.workspace === ctrl.ws, 'Workspace задания не совпадает с активным контроллером');
-    ensure(!ctrl.adminChat || job.conversationId !== ctrl.adminChat, 'Нельзя отправить задание в главный чат');
+    ensure((!ctrl.adminChat || job.conversationId!==ctrl.adminChat) && (!job.admin || job.conversationId!==job.admin),'Нельзя отправить задание в главный чат');
     ensure(!job.conversationId || valid(job.conversationId), 'Некорректный ID агента');
     if (isSync) ensure(valid(job.conversationId), 'Для чтения чата нужен conversationId');
 
     const peers = await related(job.workspace, job.conversationId);
     let child, createdForSync = false, createdByExt = false;
-    if (isSync) {
+    if (closing) {
+      if (!peers.length) return finish(job, 'closed', {conversationId:job.conversationId, alreadyClosed:true, closedTabs:0});
+      ensure(peers.length === 1, 'Несколько вкладок агента');
+      child = peers[0];
+      ensure(!child.pinned && !child.pendingUrl && !child.discarded && !(await getSession(jobKey(child.id))), 'Вкладка защищена или занята');
+      if (!job.syncFirst) {
+        await safeClose({...job, session:ctrl.session, tab:child.id}, false);
+        return finish(job, 'closed', {conversationId:job.conversationId, closedTabs:1});
+      }
+    } else if (isSync) {
       const reusable = peers.find(t => !t.pinned && !t.discarded && !t.pendingUrl);
       if (reusable && !(await getSession(jobKey(reusable.id)))) {
         child = reusable;
@@ -326,18 +491,20 @@ async function dispatch(ctrl, job) {
       if (!child) {
         const url = `https://app.clickup.com/${job.workspace}/ai/brain?conversationId=${job.conversationId}`;
         child = await createChildTab(ctrl, url);
-        createdForSync = true;
+        createdForSync = !job.keepOpen;
         createdByExt = true;
       }
     } else if (peers.length) {
       if (!job.conversationId) {
-        // New agent spawn: allow reusing an idle empty /ai/brain tab; only block if another blank tab has a draft or active job.
+        // New agent spawn: allow reusing an idle empty /ai/brain tab (or one with our own stale just-submitted draft).
+        const prev = await getSession('lastNewPrompt:' + job.workspace);
+        const prevPrompt = prev && Date.now() - prev.at < 180000 ? prev.prompt : null;
         for (const t of peers) {
           if (await getSession(jobKey(t.id))) {
             throw new Error('Другой новый чат ещё запускается. Подождите пару секунд.');
           }
-          const p = await probe(t.id).catch(() => null);
-          if (p && (!p.empty || p.busy)) {
+          const p = await probe(t.id, prevPrompt).catch(() => null);
+          if (p && ((!p.empty && !p.ownStaleDraft) || p.busy)) {
             throw new Error('Открыт другой новый чат с общим черновиком. Сохраните его и закройте вкладку.');
           }
           if (!child && !t.pinned && !t.discarded && !t.pendingUrl) {
@@ -363,7 +530,7 @@ async function dispatch(ctrl, job) {
       createdByExt = true;
     }
 
-    const j = { ...job, kind: isSync ? 'sync' : 'send', createdForSync, createdByExt, tab: child.id, session: ctrl.session, phase: 'opening', until: Date.now() + (isSync ? 90000 : 75000) };
+    const j = { ...job, closing, kind: isSync ? 'sync' : 'send', createdForSync, createdByExt, tab: child.id, session: ctrl.session, phase: 'opening', until: Date.now() + (isSync ? 90000 : 75000) };
     await putSession(jobKey(child.id), j);
     wake(child.id);
   } catch (e) {
@@ -384,7 +551,7 @@ async function resolveLiveConfig(ctrl) {
   // Try the remembered admin tab first, without failing if it was closed or switched.
   if (ctrl.adminTabId != null) {
     const p = await probe(ctrl.adminTabId).catch(() => null);
-    if (p?.ws === ctrl.ws && p.config) return saveCfg(ctrl.ws, p.config);
+    if (p?.ws===ctrl.ws && (!ctrl.adminChat || p.chat===ctrl.adminChat) && p.config) return saveCfg(ctrl.ws,p.config);
   }
   const saved = ctrl.lastConfig || await getSavedCfg(ctrl.ws);
   return saved;
@@ -407,20 +574,31 @@ async function swPollOnce() {
     const liveCfg = await resolveLiveConfig(ctrl);
     let connection = 'online', error = '', lastPollAt = Date.now();
     try {
+      const snapshot = await dispatcherSnapshot(ctrl);
       const r = await post('next', {
+        snapshot,
         workspace: ctrl.ws,
         admin: ctrl.adminChat || null,
-        config: liveCfg || null,
+        config: snapshot.main?.config || liveCfg || null,
         rev: roster?.rev ?? null,
-        extVersion: EXT_VER,
+        extVersion: EXT_VER, wakeProtocol: 2,
       });
       ensure(r.v === PROTO, 'Нужна соответствующая версия моста (v3)');
+      if (r.resources) await putSession('capacity:'+ctrl.ws,{...r.resources,at:Date.now()});
       if (r.savedConfig) await saveCfg(ctrl.ws, r.savedConfig);
       if (r.roster) await cache(ctrl.ws, r.roster);
+      for (const item of r.observe || []) {
+        const j = {...item, session:ctrl.session, phase:'running', observeOnly:true};
+        if (observedRun(j) && j.workspace === ctrl.ws && !snapshot.tracking.includes(j.id)) {
+          const key = 'observe:'+j.id;
+          await putSession(key,{...j,key,again:0});
+        }
+      }
       if (r.job) {
         await dispatch(ctrl, r.job);
       }
-      await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · ${ctrl.ws} · мост подключён`);
+      if (r.resources?.holdNew) await setGlobalBadge('RAM','#B74D17',`Новые запуски на паузе. Свободно ${r.resources.freeMiB} МиБ. Наблюдение продолжается.`);
+      else await setGlobalBadge('ON', '#3860D9', `ClickUp Agents ON · ${ctrl.ws} · мост подключён`);
       nextMs = 1800;
     } catch (e) {
       connection = e.temporary ? 'offline' : 'error';
@@ -441,6 +619,19 @@ async function deliver(j, s, loc) {
     if (j.again <= Date.now()) return (await flush(j)).pending ? { mode: 'pending' } : { mode: 'idle' };
     return { mode: 'pending' };
   }
+  if (observedRun(j) && (!j.doc || j.doc!==s.documentId)) {
+    const c=await getController();
+    if (!s.documentId || !matches(loc,j.workspace,j.conversationId) || !matches(locationOf(s.url),j.workspace,j.conversationId) ||
+        !c?.enabled || c.ws!==j.workspace || c.session!==j.session || c.adminChat===j.conversationId ||
+        (j.doc && (j.reopens||0)>=2) || j.until<=Date.now()) {
+      await fail(j,'Нельзя безопасно продолжить наблюдение. Проверьте историю чата.');return {mode:'idle'};
+    }
+    const o=j.doc?observerFor(j,j.tab,s.documentId):{...j,doc:s.documentId,observeOnly:true};
+    await putSession(jobKey(o.tab),o);
+    return observerPayload(o);
+  }
+  // No old or partial observer may fall through to the composer path.
+  if ((j.observeOnly || j.phase==='running') && !j.doc) return {mode:'idle'};
   if (j.doc) {
     if (j.doc !== s.documentId) await fail(j, 'Страница перезагружена. Повторная отправка заблокирована.');
     return { mode: 'idle' };
@@ -450,11 +641,14 @@ async function deliver(j, s, loc) {
     return { mode: 'idle' };
   }
   await putSession(jobKey(j.tab), { ...j, doc: s.documentId, phase: 'preparing' });
-  return { mode: 'job', job: { id: j.id, kind: j.kind || 'send', workspace: j.workspace, conversationId: j.conversationId, prompt: j.prompt, model: j.model, effort: j.effort } };
+  const prev = !j.conversationId ? await getSession('lastNewPrompt:' + j.workspace) : null;
+  const prevPrompt = prev && Date.now() - prev.at < 180000 ? prev.prompt : null;
+  return { mode: 'job', job: { id: j.id, kind: j.kind || 'send', workspace: j.workspace, conversationId: j.conversationId, prompt: j.prompt, prevPrompt, model: j.model, effort: j.effort } };
 }
 
 async function stage(m, j) {
-  if (m.type === 'cua:fail') return fail(j, m.error);
+  if (m.type==='cua:fail') return fail(j,m.error);
+  if (j.observeOnly && !['cua:heartbeat','cua:done'].includes(m.type)) return {ok:false,error:'Режим только наблюдения'};
   try {
     const tab = await chrome.tabs.get(j.tab), loc = locationOf(tab.pendingUrl || tab.url);
     if (m.type === 'cua:heartbeat') {
@@ -482,29 +676,49 @@ async function stage(m, j) {
       if (j.phase !== 'running') return { ok: true, steers: [] };
       try { return await post('steers', { ...base(j) }); } catch { return { ok: true, steers: [] }; }
     }
-    if (m.type === 'cua:steer_ack') {
-      try { return await post('steer-ack', { ...base(j), steerId: m.steerId, ok: !!m.ok, error: m.error || null }); }
-      catch { return { ok: false }; }
+    if (m.type==='cua:steer_ack') {
+      if (j.phase!=='running' || !matches(loc,j.workspace,j.conversationId) || !same(m,j)) return {ok:false};
+      try {
+        const r=await post('steer-ack',{...base(j),steerId:m.steerId,ok:!!m.ok,error:m.error||null,
+          proof:m.proof||null,draftVisible:m.draftVisible===true});
+        const p=m.proof;
+        if (r.state==='observed' && r.steerId===m.steerId && p?.role==='user' && valid(p.messageId) &&
+            p.conversationId===j.conversationId && p.userMessageId===j.userMessageId && typeof p.content==='string') {
+          const observations=[...(j.observations||[]).filter(x=>x.steerId!==r.steerId),
+            {messageId:p.messageId,steerId:r.steerId,content:p.content,role:'user',lateReceipt:p.late===true}];
+          await putSession(jobKey(j.tab),{...j,observations:observations.slice(-99)});
+        }
+        return r;
+      } catch {return {ok:false};}
     }
     ensure(j.until > Date.now(), 'Задание устарело');
     if (m.type === 'cua:synced') {
       ensure(j.kind === 'sync', 'Неверный тип задания для synced');
       ensure(matches(loc, j.workspace, j.conversationId), 'Адрес чата изменился при чтении');
       ensure(Array.isArray(m.messages), 'Ожидается массив сообщений');
+      if (j.closing) {
+        ensure(m.messages.length > 0, 'Не удалось прочитать переписку, вкладка оставлена открытой');
+        await post('snapshot', {...base(j), conversationId:j.conversationId, messages:m.messages});
+        await safeClose(j, false);
+        return finish(j, 'closed', {conversationId:j.conversationId, closedTabs:1, messages:m.messages});
+      }
       return finish(j, 'synced', { conversationId: j.conversationId, title: String(m.title || '').slice(0, 200), messages: m.messages });
     }
     ensure(same(m, j), 'Другая модель или effort');
     if (m.type === 'cua:arm') {
+      ensure(!j.admin || j.conversationId!==j.admin,'Нельзя писать в родительский чат миссии');
       ensure(j.kind !== 'sync' && j.phase === 'preparing', 'Неверная фаза запуска');
       ensure(matches(loc, j.workspace, j.conversationId), 'Изменился адрес вкладки агента');
       ensure(!tab.pinned, 'Вкладка агента закреплена');
       const ctrl = await getController();
       ensure(ctrl?.enabled && ctrl.ws === j.workspace, 'Фоновый приём отключён');
       ensure(!ctrl.adminChat || j.conversationId !== ctrl.adminChat, 'Цель совпала с главным чатом');
+      const prev = !j.conversationId ? await getSession('lastNewPrompt:' + j.workspace) : null;
+      const prevPrompt = prev && Date.now() - prev.at < 180000 ? prev.prompt : null;
       for (const peer of await related(j.workspace, j.conversationId, j.tab)) {
         ensure(!(await getSession(jobKey(peer.id))), 'Другая вкладка с тем же адресом уже занята');
-        const pp = await probe(peer.id).catch(() => null);
-        ensure(!pp || (pp.empty && !pp.busy), 'Есть другая вкладка с тем же черновиком');
+        const pp = await probe(peer.id, prevPrompt).catch(() => null);
+        ensure(!pp || ((pp.empty || pp.ownStaleDraft) && !pp.busy), 'Есть другая вкладка с тем же черновиком');
       }
       await post('arm', { ...base(j), conversationId: j.conversationId });
       await putSession(jobKey(j.tab), { ...j, phase: 'armed', until: Date.now() + 85000 });
@@ -514,9 +728,12 @@ async function stage(m, j) {
     ensure(valid(m.userMessageId), 'Не найден ID нового сообщения');
     if (m.type === 'cua:started') {
       ensure(j.phase === 'armed', 'Нет разрешения на отправку');
-      const report = { ...base(j), conversationId: m.conversationId, userMessageId: m.userMessageId };
+      const report = { ...base(j), conversationId: m.conversationId, userMessageId: m.userMessageId, thread:m.thread };
       try { await post('started', report); } catch (e) { if (!e.temporary) throw e; await post('started', report); }
-      const active = { ...j, phase: 'running', conversationId: m.conversationId, userMessageId: m.userMessageId, until: Date.now() + 1200000 };
+      if (!j.conversationId && typeof j.prompt === 'string') {
+        await putSession('lastNewPrompt:' + j.workspace, { prompt: j.prompt, at: Date.now() });
+      }
+      const active = { ...j, phase: 'running', conversationId: m.conversationId, userMessageId: m.userMessageId, thread:m.thread, observations:[], until: Date.now() + 1200000 };
       delete active.prompt;
       await session.set({ [jobKey(j.tab)]: active, [ownKey(j.tab)]: { ws: j.workspace, chat: m.conversationId, agent: j.agentId } });
       return { ok: true };
@@ -550,6 +767,10 @@ async function handle(m, s) {
   const current = await chrome.tabs.get(tab).catch(() => null);
   if (!current) return { mode: 'idle' };
   const loc = locationOf(current.pendingUrl || current.url);
+  if (m.type === 'cua:wake_arm_v2') {
+    if (j || current.pendingUrl || current.discarded || await getSession(ownKey(tab))) return {ok:false};
+    return armWakeFromTab(m, s, loc);
+  }
   if (j) {
     if (m.type === 'cua:poll') return deliver(j, s, loc);
     if (j.phase === 'outbox' || m.id !== j.id || !j.doc || j.doc !== s.documentId) return { ok: false, error: 'Устаревшая страница' };
@@ -574,7 +795,7 @@ async function handle(m, s) {
     return post('transcript', { workspace: ctrl.ws, admin: ctrl.adminChat || null, agentId: m.agentId, offset: m.offset || 0 });
   }
   if (m.type === 'cua:mission_stop') {
-    const r = await post('mission-stop', { workspace: ctrl.ws, reason: m.reason || 'Остановлено из панели расширения' });
+    const r = await post('mission-stop', { workspace: ctrl.ws, missionId: m.missionId, reason: m.reason || 'Остановлено из панели расширения' });
     await cache(ctrl.ws, r.roster);
     return r;
   }
@@ -586,7 +807,7 @@ async function handle(m, s) {
     return r;
   }
   if (m.type === 'cua:poll') {
-    if (m.config) await saveCfg(ctrl.ws, m.config);
+    if (m.config && (!ctrl.adminChat || loc.chat===ctrl.adminChat)) await saveCfg(ctrl.ws,m.config);
     const bs = await getSession('bridge_status');
     // Keep the SW poll loop warm whenever a Brain tab checks in, without double-calling /next.
     if (!bs?.lastPollAt || Date.now() - bs.lastPollAt > 2000) {
@@ -624,6 +845,10 @@ async function changed(tab, url, removed = false) {
   if (own && (removed || !matches(loc, own.ws, own.chat))) await session.remove(ownKey(tab));
   if (!j || j.phase === 'outbox') return;
   if (!removed && j.phase === 'armed' && !j.conversationId && loc?.ws === j.workspace && (!j.admin || loc.chat !== j.admin)) return;
+  if (removed && observedRun(j) && (j.reopens||0)<2 && j.until>Date.now() && ctrl?.enabled &&
+      ctrl.ws===j.workspace && ctrl.session===j.session && ctrl.adminChat!==j.conversationId) {
+    await enqueueObserver(j);return;
+  }
   if (removed || !matches(loc, j.workspace, j.conversationId)) await fail(j, removed ? 'Вкладка агента закрыта' : 'Агент перешёл в другой чат');
 }
 

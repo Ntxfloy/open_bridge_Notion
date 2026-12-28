@@ -174,6 +174,18 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
         "clickup_steer_agent",
         "clickup_mission",
         "clickup_list_agents",
+        "clickup_close_agent",
+        "clickup_reopen_agent",
+        "clickup_list_tabs",
+        "clickup_spawn_batch",
+        "clickup_wait_all",
+        "clickup_delegate",
+        "clickup_handoff",
+        "clickup_preflight",
+        "clickup_recover",
+        "clickup_diagnostics",
+        "clickup_budget",
+        "clickup_pipeline",
         "clickup_spawn_agent",
         "clickup_send_agent",
         "clickup_clone_agent",
@@ -199,6 +211,29 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
         );
     }
 
+    for (tool, fields) in [
+        (
+            "clickup_sleep_wait",
+            &[
+                "mission_id",
+                "watch_only",
+                "since_seq",
+                "since_timestamp",
+                "ack_ids",
+            ][..],
+        ),
+        ("clickup_notify_parent", &["mission_id", "run_id"][..]),
+        (
+            "clickup_mission",
+            &["admin", "min_minutes", "max_minutes", "mission_id"][..],
+        ),
+    ] {
+        let schema =
+            &tools.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
+        for &field in fields {
+            assert!(schema.get(field).is_some(), "missing {tool}.{field}");
+        }
+    }
     let prompt_txt = replies[2]["result"]["messages"][0]["content"]["text"]
         .as_str()
         .unwrap();
@@ -224,7 +259,8 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
     assert_eq!(caps["platform"], "clickup");
     assert_eq!(caps["workspace"], ws);
     assert_eq!(caps["maxSlots"], 5);
-    assert_eq!(caps["schema"], 4);
+    assert_eq!(caps["schema"], 7);
+    assert!(caps["resources"]["holdNew"].is_boolean());
 
     let list = payload(&replies[15]);
     assert_eq!(list["platform"], "clickup");
@@ -237,6 +273,14 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
     assert_eq!(spawned["queued"], true);
     let run_id = spawned["run"]["runId"].as_str().unwrap().to_owned();
 
+    let dispatch = run_stdio(&cfg, &db, &arch, &script, &[
+        call(80,"clickup_preflight",json!({"workspace":ws})),
+        call(81,"clickup_budget",json!({"workspace":ws,"credits_per_run":3})),
+        call(82,"clickup_wait_all",json!({"workspace":ws,"run_ids":[run_id],"timeout_sec":0})),
+    ]);
+    assert_eq!(payload(&dispatch[0])["fresh"], false);
+    assert_eq!(payload(&dispatch[1])["credits_per_run"], 3);
+    assert_eq!(payload(&dispatch[2])["done"], false);
     // Second batch: clone busy agent, supersede memory, FTS5 search, wait timeout check, cancel run.
     let reqs2 = vec![
         call(
@@ -302,7 +346,7 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
         call(
             32,
             "clickup_mission",
-            json!({"action":"start","workspace":ws,"goal":"Ночной прогон","max_hours":4,"max_turns":10,"check_interval_sec":30}),
+            json!({"action":"start","workspace":ws,"goal":"Ночной прогон","admin":"101","max_minutes":90,"min_minutes":0,"max_turns":10,"check_interval_sec":30}),
         ),
         call(
             33,
@@ -351,7 +395,11 @@ fn clickup_agents_tools_end_to_end_over_stdio() {
             .any(|e| e["message"] == "PING-CHECK-99")
     );
     assert_eq!(payload(&replies2[11])["state"], "pending");
-    assert_eq!(payload(&replies2[12])["state"], "active");
+    let mission = payload(&replies2[12]);
+    assert_eq!(mission["state"], "active");
+    assert_eq!(mission["adminChat"], "101");
+    assert_eq!(mission["maxHours"], 1.5);
+    assert_eq!(mission["wakeState"], "waiting");
     assert_eq!(payload(&replies2[13])["turnsUsed"], 1);
     assert_eq!(payload(&replies2[14])["state"], "completed");
     let arch_res = payload(&replies2[15]);
